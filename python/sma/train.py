@@ -547,6 +547,7 @@ def train(
     resume: Optional[Dict[str, Any]] = None,
     optimizer_state: Optional[Dict[str, Any]] = None,
     carry_optimizer_state: Optional[Dict[str, Any]] = None,
+    carry_rng_state: Optional[Dict[str, Any]] = None,
     log=lambda _msg: None,
     telemetry=lambda _event: None,
     telemetry_interval_ms: int = 1000,
@@ -665,7 +666,13 @@ def train(
             group["betas"] = tuple(cfg.betas)
             group["eps"] = cfg.eps
             group["weight_decay"] = decay
-        log("carried optimizer moments from the working parent")
+        log("carried optimizer moments from the parent")
+        if carry_rng_state is not None:
+            try:
+                restore_rng_state(carry_rng_state)
+            except Exception as exc:  # noqa: BLE001
+                raise ValueError(f"carry_rng_state is incompatible: {exc}") from exc
+            log("carried RNG state from the parent")
 
     if resume is not None:
         # Refuse to resume across a changed corpus or config. Silently continuing

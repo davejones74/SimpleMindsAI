@@ -867,6 +867,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
     const job = await sup.startTraining({
       mode: req.body?.mode,
       parentVersion: req.body?.parentVersion ?? null,
+      carryOptimizerFromParent: req.body?.carryOptimizerFromParent === true,
       minEligible: req.body?.minEligible,
     });
     ok(res, { job });

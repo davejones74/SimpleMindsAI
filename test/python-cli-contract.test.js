@@ -32,6 +32,9 @@ function exactArgs() {
     selectBest: true,
     runId: "run-1",
     stageOnly: true,
+    carryOptimizer: true,
+    requireParentOptimizer: true,
+    carryRngState: true,
   });
 }
 
@@ -46,6 +49,9 @@ test("Node train arguments place every option after the train subcommand", () =>
   assert.equal(args[args.indexOf("--seed") + 1], "17");
   assert.equal(args[args.indexOf("--run-id") + 1], "run-1");
   assert.ok(args.includes("--stage-only"));
+  assert.ok(args.includes("--carry-optimizer"));
+  assert.ok(args.includes("--require-parent-optimizer"));
+  assert.ok(args.includes("--carry-rng-state"));
 });
 
 test("the real Python CLI accepts the exact Node-generated train arguments", () => {
@@ -60,4 +66,6 @@ test("the real Python CLI accepts the exact Node-generated train arguments", () 
   assert.match(result.stdout, /--validation-policy/);
   assert.match(result.stdout, /--require-prospective-validation/);
   assert.match(result.stdout, /--seed/);
+  assert.match(result.stdout, /--require-parent-optimizer/);
+  assert.match(result.stdout, /--carry-rng-state/);
 });

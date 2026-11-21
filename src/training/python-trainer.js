@@ -191,6 +191,8 @@ export function buildPythonTrainArgs({
   runId = null,
   stageOnly = false,
   carryOptimizer = false,
+  requireParentOptimizer = false,
+  carryRngState = false,
 } = {}) {
   const args = [
     "train",
@@ -216,6 +218,8 @@ export function buildPythonTrainArgs({
   if (runId) args.push("--run-id", String(runId));
   if (stageOnly) args.push("--stage-only");
   if (carryOptimizer) args.push("--carry-optimizer");
+  if (requireParentOptimizer) args.push("--require-parent-optimizer");
+  if (carryRngState) args.push("--carry-rng-state");
   return args;
 }
 
@@ -260,6 +264,33 @@ export function pythonTrainer({
     resolveWorking: () => resolvePythonWorking({ store, bin, run, signal }),
     setWorking: (version, meta = null) => setPythonWorking(version, { store, bin, run, signal, meta }),
     setWorkingLastGood: (version, meta = null) => setPythonWorking(version, { store, bin, run, signal, meta, lastGood: true }),
+
+    /**
+     * Read-only validation of the optimizer continuation state stored for an
+     * explicit parent. This runs before the lifecycle builds a snapshot, so a
+     * missing or unusable state cannot consume fresh material or create a run.
+     */
+    async validateParentOptimizer({ version, path: parentPath = null } = {}) {
+      if (!version) throw new Error("validateParentOptimizer requires a version");
+      const out = await run(["optimizer-check", "--parent", String(version)], {
+        store,
+        bin,
+        timeoutMs,
+        signal,
+      });
+      if (!out?.ok) {
+        const err = new Error(out?.error ?? `optimizer state for ${version} is not usable`);
+        err.code = out?.code ?? "OPTIMIZER_STATE_INVALID";
+        err.parentVersion = version;
+        err.parentPath = parentPath;
+        throw err;
+      }
+      return {
+        ...out,
+        parentVersion: out.parentVersion ?? version,
+        parentPath: parentPath ?? out.parentPath ?? null,
+      };
+    },
 
     /**
      * Cheap, read-only corpus preflight. Loads only the parent tokenizer and
@@ -337,6 +368,8 @@ export function pythonTrainer({
         runId,
         stageOnly,
         carryOptimizer: configuration.carryOptimizer ?? carryOptimizer,
+        requireParentOptimizer: configuration.requireParentOptimizer === true,
+        carryRngState: configuration.carryRngState === true,
       });
 
       const t0 = Date.now();

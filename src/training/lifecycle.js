@@ -132,6 +132,18 @@ export async function executeFullRun({
   const corpusPolicy = corpusOnly ? "accumulated-reviewed-corpus" : "fresh-delta";
   const t = assertTrainer(trainer);
   const pythonMode = t.kind === "python";
+  const requestedParent = options.parentVersion ?? null;
+  const carryOptimizerFromParent = options.carryOptimizerFromParent === true;
+  if (carryOptimizerFromParent && !pythonMode) {
+    const err = new Error("optimizer carry requires the Python trainer");
+    err.code = "OPTIMIZER_CARRY_UNSUPPORTED";
+    throw err;
+  }
+  if (carryOptimizerFromParent && !requestedParent) {
+    const err = new Error("optimizer carry requires an explicit parentVersion");
+    err.code = "OPTIMIZER_CARRY_PARENT_REQUIRED";
+    throw err;
+  }
   if (pythonMode) {
     if (validationPolicy !== "document-source-disjoint") {
       const err = new Error(
@@ -215,6 +227,8 @@ export async function executeFullRun({
   let missionFreshSet = null;
   let evalGuard = null;
   let validationBank = null;
+  let explicitParentBaseline = null;
+  let optimizerCarryProvenance = null;
   let snapshot = null;
   let trainingResult = null;
   let baselineResult = null;
@@ -233,6 +247,46 @@ export async function executeFullRun({
   let manifestPath = null;
   let generationQuality = null;
   try {
+    // Explicit-parent optimizer carry is validated before any snapshot is
+    // collected. A missing/corrupt/incompatible state must not create a run
+    // artifact or consume fresh material.
+    if (carryOptimizerFromParent) {
+      explicitParentBaseline = await t.resolveVersion(requestedParent);
+      if (!explicitParentBaseline) {
+        const err = new Error(`trainer cannot resolve an explicit parent version (${requestedParent})`);
+        err.code = "OPTIMIZER_PARENT_UNRESOLVED";
+        throw err;
+      }
+      if (typeof t.validateParentOptimizer !== "function") {
+        const err = new Error("trainer cannot validate explicit-parent optimizer state");
+        err.code = "OPTIMIZER_CARRY_UNSUPPORTED";
+        throw err;
+      }
+      try {
+        optimizerCarryProvenance = await t.validateParentOptimizer({
+          version: explicitParentBaseline.version,
+          path: explicitParentBaseline.path,
+        });
+      } catch (err) {
+        if (!err.code) err.code = "OPTIMIZER_STATE_INVALID";
+        throw err;
+      }
+      if (!optimizerCarryProvenance?.ok) {
+        const err = new Error(
+          optimizerCarryProvenance?.error ?? "explicit parent has no valid optimizer state",
+        );
+        err.code = optimizerCarryProvenance?.code ?? "OPTIMIZER_STATE_INVALID";
+        throw err;
+      }
+      if (optimizerCarryProvenance.parentVersion !== explicitParentBaseline.version) {
+        const err = new Error(
+          `optimizer provenance parent ${optimizerCarryProvenance.parentVersion} does not match requested parent ${explicitParentBaseline.version}`,
+        );
+        err.code = "OPTIMIZER_PARENT_MISMATCH";
+        throw err;
+      }
+    }
+
     // ---- immutable evaluation set (frozen on first load) ----
     evalSet = await loadEvaluationSet({
       datasetId: options.evalDatasetId,
@@ -806,13 +860,12 @@ export async function executeFullRun({
     // explicit training-parent (from the dashboard selector) is validated
     // fail-closed via resolveVersion and never silently swapped for the active
     // pointer.
-    const requestedParent = options.parentVersion ?? null;
     // The stable baseline is what the publication gate compares against. The
     // training baseline may instead be the durable working checkpoint; those are
     // deliberately different identities.
     const pythonBaseline = pythonMode
       ? requestedParent
-        ? (typeof t.resolveVersion === "function" ? await t.resolveVersion(requestedParent) : null)
+        ? explicitParentBaseline ?? (typeof t.resolveVersion === "function" ? await t.resolveVersion(requestedParent) : null)
         : await t.resolveBaseline()
       : null;
     if (pythonMode && requestedParent && !pythonBaseline) {
@@ -821,7 +874,9 @@ export async function executeFullRun({
     const stableBaseline = pythonBaseline;
     let trainingBaseline = pythonBaseline;
     let workingBaseline = null;
-    let parentSelection = requestedParent ? "explicit" : "stable";
+    let parentSelection = requestedParent
+      ? (carryOptimizerFromParent ? "explicit-carry" : "explicit")
+      : "stable";
     let workingResolveError = null;
     let workingRollback = null;
     const workingSupported =
@@ -878,6 +933,37 @@ export async function executeFullRun({
         parentSelection = "stable-bootstrap-working";
       }
     }
+
+    const workingCarry = workingSupported && parentSelection === "working";
+    const optimizerCarryMode = carryOptimizerFromParent
+      ? "explicit-parent"
+      : workingCarry
+        ? "working-parent"
+        : "none";
+    const optimizerParentVersion = optimizerCarryMode === "none"
+      ? null
+      : (trainingBaseline?.version ?? null);
+    const optimizerCarryRecord = carryOptimizerFromParent
+      ? {
+          required: true,
+          mode: "explicit-parent",
+          sourceVersion: trainingBaseline?.version ?? null,
+          sourcePath: optimizerCarryProvenance?.optimizerPath ?? null,
+          sourceSha256: optimizerCarryProvenance?.optimizerSha256 ?? null,
+          stepsCompleted: optimizerCarryProvenance?.optimizerSteps ?? null,
+          stateTensors: optimizerCarryProvenance?.stateTensors ?? null,
+          rngStatePresent: optimizerCarryProvenance?.rngStatePresent ?? false,
+          carriedFields: optimizerCarryProvenance?.availableFields ?? ["optimizer"],
+          notCarriedFields: optimizerCarryProvenance?.notCarriedFields ?? [],
+        }
+      : workingCarry
+        ? {
+            required: false,
+            mode: "working-parent",
+            sourceVersion: trainingBaseline?.version ?? null,
+            carriedFields: ["optimizer"],
+          }
+        : null;
 
     // ---- corpus preflight (Python path only) ----
     // A snapshot shorter than one `--seq-len` block cannot train. Sizing it here
@@ -1112,6 +1198,9 @@ export async function executeFullRun({
       baseModelVersion: trainingBaseline?.version ?? null,
       stableBaselineVersion: stableBaseline?.version ?? null,
       parentSelection,
+      optimizerParentVersion,
+      optimizerCarryMode,
+      optimizerCarry: optimizerCarryRecord,
       workingRollback,
       datasetId: snapshot.manifest.datasetId,
       datasetVersion: snapshot.manifest.datasetVersion,
@@ -1198,6 +1287,9 @@ export async function executeFullRun({
       resultParentVersion: trainingBaseline?.version ?? null,
       stableBaselineVersion: stableBaseline?.version ?? null,
       parentSelection,
+      optimizerParentVersion,
+      optimizerCarryMode,
+      optimizerCarry: optimizerCarryRecord,
       workingRollback,
       workingDecision: null,
       workingVersion: null,
@@ -1320,7 +1412,9 @@ export async function executeFullRun({
         checkpointDir: options.paths?.models ?? config.paths.models,
         recordCount: snapshot.manifest.recordCount,
         parentVersion: trainingBaseline?.version ?? null,
-        carryOptimizer: workingSupported && parentSelection === "working",
+        carryOptimizer: carryOptimizerFromParent || workingCarry,
+        requireParentOptimizer: carryOptimizerFromParent,
+        carryRngState: carryOptimizerFromParent,
         // Data-derived budget when the preflight could size the corpus; the
         // adapter falls back to its fixed legacy default when it could not.
         steps: trainingBudget?.steps ?? null,
@@ -1335,6 +1429,14 @@ export async function executeFullRun({
         validationPolicy,
       },
     });
+
+    if (carryOptimizerFromParent && trainingResult.carryOptimizerFrom !== trainingBaseline?.version) {
+      const err = new Error(
+        `explicit optimizer carry resolved ${trainingResult.carryOptimizerFrom ?? "no source"}, expected ${trainingBaseline?.version}`,
+      );
+      err.code = "OPTIMIZER_PARENT_MISMATCH";
+      throw err;
+    }
 
     if (pythonMode && trainingBudget && trainingBudget.minSteps > 0) {
       const actualSteps = Number(trainingResult.stepsCompleted ?? 0);
@@ -1870,6 +1972,9 @@ export async function executeFullRun({
       stableBaselineVersion: stableBaseline?.version ?? null,
       workingParentVersion: trainingBaseline?.version ?? null,
       parentSelection,
+      optimizerParentVersion,
+      optimizerCarryMode,
+      optimizerCarry: optimizerCarryRecord,
       workingRollback,
       workingDecision: workingDecision?.decision ?? null,
       workingVersion: workingAccepted ? trainingResult.version ?? null : null,

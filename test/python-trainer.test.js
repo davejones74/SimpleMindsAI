@@ -17,7 +17,7 @@ config.review.gateContent = false;
 const tmp = () => path.join(mkdtempSync(path.join(tmpdir(), "sma-py-")));
 
 /** A fake `sma.brain` invoked through the injectable `run` seam (no Python). */
-function makeFakeBrain({ status, active = null, train = null, evalLossByVersion = {} } = {}) {
+function makeFakeBrain({ status, active = null, train = null, optimizerCheck = null, evalLossByVersion = {} } = {}) {
   const calls = [];
   const run = async (args) => {
     calls.push([...args]);
@@ -29,6 +29,7 @@ function makeFakeBrain({ status, active = null, train = null, evalLossByVersion 
       return { ok: true, verb: "active", activeVersion: active };
     }
     if (verb === "train") return train;
+    if (verb === "optimizer-check") return optimizerCheck;
     if (verb === "publish") {
       return { ok: true, verb: "publish", version: args[args.indexOf("--version") + 1], published: true, alreadyCommitted: false };
     }
@@ -108,6 +109,42 @@ test("pythonTrainer.train forwards the descriptor and normalises the result", as
   assert.equal(trainCall[trainCall.indexOf("--steps") + 1], "7");
   assert.equal(trainCall[trainCall.indexOf("--run-id") + 1], "run-7");
   assert.equal(trainCall[trainCall.indexOf("--compute-dtype") + 1], "float32", "cpu forces fp32");
+});
+
+test("pythonTrainer validates explicit-parent optimizer state before training", async () => {
+  const { run, calls } = makeFakeBrain({
+    status: { versions: [{ version: "v939", committed: true }] },
+    active: "v939",
+    optimizerCheck: {
+      ok: true,
+      parentVersion: "v939",
+      optimizerPath: "/store/_runs/v939.train-state.pt",
+      optimizerSha256: "sha-v939",
+      optimizerSteps: 29,
+      stateTensors: 74,
+      rngStatePresent: true,
+      availableFields: ["optimizer", "rngState"],
+      notCarriedFields: ["order", "cursor"],
+    },
+  });
+  const t = pythonTrainer({ run, device: "cpu" });
+  const out = await t.validateParentOptimizer({ version: "v939", path: "/store/v939" });
+  assert.equal(out.parentVersion, "v939");
+  assert.equal(out.optimizerSha256, "sha-v939");
+  const call = calls.find((c) => c[0] === "optimizer-check");
+  assert.equal(call[call.indexOf("--parent") + 1], "v939");
+});
+
+test("pythonTrainer maps missing or corrupt optimizer state to a typed failure", async () => {
+  const { run } = makeFakeBrain({
+    status: { versions: [{ version: "v939", committed: true }] },
+    optimizerCheck: { ok: false, code: "OPTIMIZER_STATE_CORRUPT", error: "bad pickle", parentVersion: "v939" },
+  });
+  const t = pythonTrainer({ run, device: "cpu" });
+  await assert.rejects(
+    t.validateParentOptimizer({ version: "v939" }),
+    (err) => err.code === "OPTIMIZER_STATE_CORRUPT" && /bad pickle/.test(err.message),
+  );
 });
 
 test("pythonTrainer.train fails closed when Python does not publish", async () => {

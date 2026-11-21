@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -58,6 +58,9 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
     lastGood: [],
     activate: [],
     trainParents: [],
+    trainConfigs: [],
+    optimizerChecks: [],
+    resolveWorking: 0,
   };
   let working = startingWorking;
   let pointer = workingPointer;
@@ -73,7 +76,22 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
       return { version, path: `/tmp/${version}` };
     },
     async resolveWorking() {
+      calls.resolveWorking += 1;
       return working ? { version: working, path: `/tmp/${working}`, pointer, lastGoodVersion: pointer?.lastGoodVersion ?? null } : null;
+    },
+    async validateParentOptimizer({ version }) {
+      calls.optimizerChecks.push(version);
+      return {
+        ok: true,
+        parentVersion: version,
+        optimizerPath: `/tmp/_runs/${version}.train-state.pt`,
+        optimizerSha256: `sha-${version}`,
+        optimizerSteps: 29,
+        stateTensors: 74,
+        rngStatePresent: true,
+        availableFields: ["optimizer", "rngState"],
+        notCarriedFields: ["order", "cursor"],
+      };
     },
     async setWorking(version, meta = null) {
       const previous = working;
@@ -100,11 +118,13 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
     async train({ configuration = {} }) {
       const version = `v${next++}`;
       calls.trainParents.push(configuration.parentVersion);
+      calls.trainConfigs.push({ ...configuration });
       return {
         version,
         staged: true,
         published: false,
         parentVersion: configuration.parentVersion,
+        carryOptimizerFrom: configuration.carryOptimizer ? configuration.parentVersion : null,
         finalTrainLoss: 1.0,
         finalValidationLoss: 1.0,
         initialTrainLoss: 1.2,
@@ -255,8 +275,127 @@ test("second run trains from the working pointer, not the stable active model", 
     });
     assert.equal(fake.calls.trainParents.at(-1), workingAfterFirst, "training parent is the working checkpoint");
     assert.equal(second.run.parentSelection, "working");
+    assert.equal(second.run.optimizerCarryMode, "working-parent");
+    assert.equal(fake.calls.trainConfigs.at(-1).carryOptimizer, true);
     assert.equal(second.run.workingVersion, "v901");
     assert.equal(fake.working, "v901");
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("explicit stable parent carries optimizer state from that same parent, not the working pointer", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v939", 10.0);
+    fake.setLoss("v900", 10.01);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v939", carryOptimizerFromParent: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+
+    assert.equal(out.run.parentSelection, "explicit-carry");
+    assert.equal(out.run.workingParentVersion, "v939");
+    assert.equal(out.run.optimizerParentVersion, "v939");
+    assert.equal(out.run.optimizerCarryMode, "explicit-parent");
+    assert.equal(out.run.optimizerCarry.required, true);
+    assert.equal(out.run.optimizerCarry.sourceVersion, "v939");
+    assert.equal(out.run.optimizerCarry.sourcePath, "/tmp/_runs/v939.train-state.pt");
+    assert.equal(out.run.optimizerCarry.sourceSha256, "sha-v939");
+    assert.deepEqual(out.run.optimizerCarry.carriedFields, ["optimizer", "rngState"]);
+    assert.deepEqual(fake.calls.optimizerChecks, ["v939"], "only the selected stable parent is inspected");
+    assert.equal(fake.calls.resolveWorking, 0, "explicit parent must not consult the working pointer");
+    assert.equal(fake.calls.working.length, 0, "no pointer movement");
+    assert.equal(fake.calls.activate.length, 0, "no promotion in this test");
+    assert.equal(fake.working, "v1051", "working checkpoint is preserved");
+    const configuration = fake.calls.trainConfigs.at(-1);
+    assert.equal(configuration.parentVersion, "v939");
+    assert.equal(configuration.carryOptimizer, true);
+    assert.equal(configuration.requireParentOptimizer, true);
+    assert.equal(configuration.carryRngState, true);
+    assert.equal(config.trainReplayPercent, 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("explicit stable-parent optimizer carry fails closed before snapshot creation", async () => {
+  await withConfig(baseConfig, async () => {
+    for (const [code, message] of [
+      ["OPTIMIZER_STATE_MISSING", "optimizer state is missing"],
+      ["OPTIMIZER_STATE_CORRUPT", "optimizer state is corrupt"],
+      ["OPTIMIZER_STATE_INCOMPATIBLE", "optimizer shape is incompatible"],
+    ]) {
+      const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+      fake.trainer.validateParentOptimizer = async () => {
+        const err = new Error(message);
+        err.code = code;
+        throw err;
+      };
+      await assert.rejects(
+        executeFullRun({
+          registry,
+          options: { ...options, parentVersion: "v939", carryOptimizerFromParent: true },
+          deps: {
+            store,
+            trainer: fake.trainer,
+            evaluateLoss: fake.evaluateLoss,
+            setActive,
+            evalSeed: async () => [{ promptId: "q1", prompt: "Question one?", completion: "A complete answer." }],
+          },
+        }),
+        (err) => err.code === code,
+      );
+      assert.equal(readdirSync(options.paths.snapshots).length, 0, `${code} must not create a snapshot`);
+      assert.equal(registry.listRuns().length, 0, `${code} must not create a run`);
+      assert.equal(fake.calls.trainParents.length, 0, `${code} must not train`);
+      assert.equal(fake.calls.resolveWorking, 0, `${code} must not consult working`);
+      await store.close();
+      await registry.close();
+    }
+  });
+});
+
+test("explicit parent without carry retains its existing no-carry behaviour", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v939", 10.0);
+    fake.setLoss("v900", 10.01);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v939" },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.equal(out.run.parentSelection, "explicit");
+    assert.equal(out.run.workingParentVersion, "v939");
+    assert.equal(out.run.optimizerParentVersion, null);
+    assert.equal(out.run.optimizerCarryMode, "none");
+    assert.equal(out.run.optimizerCarry, null);
+    assert.deepEqual(fake.calls.optimizerChecks, []);
+    assert.equal(fake.calls.resolveWorking, 0);
+    const configuration = fake.calls.trainConfigs.at(-1);
+    assert.equal(configuration.carryOptimizer, false);
+    assert.equal(configuration.requireParentOptimizer, false);
+    assert.equal(configuration.carryRngState, false);
     await store.close();
     await registry.close();
   });

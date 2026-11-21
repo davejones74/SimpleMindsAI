@@ -251,12 +251,13 @@ export class JobSupervisor {
     });
   }
 
-  async startTraining({ mode = "one-shot", parentVersion = null, minEligible } = {}) {
+  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, minEligible } = {}) {
     const m = mode === "continuous" ? "continuous" : "one-shot";
     return this.#start("training", {
       mode: m,
       params: {
         parentVersion: parentVersion ?? null,
+        carryOptimizerFromParent: carryOptimizerFromParent === true,
         minEligible: Number.isFinite(minEligible) ? minEligible : config.jobs.training.minEligible,
       },
     });
@@ -963,6 +964,7 @@ export class JobSupervisor {
             onTelemetry: (event) => this.telemetry.ingest(event, { jobId, now: this.clock() }),
           }),
           parentVersion: params.parentVersion,
+          carryOptimizerFromParent: params.carryOptimizerFromParent === true,
           minEligible,
           logger: this.#jobLogger(jobId),
         });

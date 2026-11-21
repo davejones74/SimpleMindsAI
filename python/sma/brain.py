@@ -433,6 +433,208 @@ def _validate_run_id(run_id: Optional[str]) -> Optional[str]:
     return node_run_id
 
 
+
+def _optimizer_check_error(code: str, error: str, parent: str, **extra: Any) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "verb": "optimizer-check",
+        "code": code,
+        "error": error,
+        "parentVersion": parent,
+        **extra,
+    }
+
+
+def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
+    """Validate an explicit parent's optimizer continuation state, read-only.
+
+    This is deliberately separate from `train`: the Node lifecycle calls it
+    before snapshot creation so a missing, corrupt, or shape-incompatible state
+    cannot consume fresh material or create a run. It never writes a pointer or
+    checkpoint and never falls back to another version's state.
+    """
+    from transformers import AutoModelForCausalLM
+
+    from . import store, train as train_mod
+
+    root = Path(args.out)
+    parent = args.parent
+    parent_dir = store.version_path(root, parent)
+    if not store.is_committed(parent_dir):
+        return _optimizer_check_error(
+            "OPTIMIZER_PARENT_NOT_COMMITTED",
+            f"parent {parent} is not committed ({parent_dir})",
+            parent,
+        )
+    optimizer_path = root / "_runs" / f"{parent}.train-state.pt"
+    if not optimizer_path.is_file():
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_MISSING",
+            f"required optimizer state is missing for parent {parent}: {optimizer_path}",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    try:
+        blob = train_mod.load_train_state(optimizer_path)
+    except Exception as exc:  # noqa: BLE001 - report the concrete load failure
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_CORRUPT",
+            f"optimizer state for parent {parent} cannot be loaded: {exc}",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    optimizer_state = blob.get("optimizer") if isinstance(blob, dict) else None
+    if not isinstance(optimizer_state, dict):
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_MISSING",
+            f"optimizer state for parent {parent} has no optimizer mapping",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    state = optimizer_state.get("state")
+    groups = optimizer_state.get("param_groups")
+    steps = blob.get("stepsCompleted")
+    if not isinstance(state, dict) or not state:
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_MISSING",
+            f"optimizer state for parent {parent} has an empty state mapping",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    if not isinstance(groups, list) or not groups:
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_INCOMPATIBLE",
+            f"optimizer state for parent {parent} has no parameter groups",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    if not isinstance(steps, int) or isinstance(steps, bool) or steps < 0:
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_INCOMPATIBLE",
+            f"optimizer state for parent {parent} has no valid stepsCompleted counter",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+
+    model_path = parent_dir / "model.safetensors"
+    if not model_path.is_file():
+        return _optimizer_check_error(
+            "OPTIMIZER_MODEL_MISSING",
+            f"parent {parent} has no model.safetensors to validate against",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        model = AutoModelForCausalLM.from_pretrained(parent_dir, dtype="auto")
+    except Exception as exc:  # noqa: BLE001
+        return _optimizer_check_error(
+            "OPTIMIZER_MODEL_INCOMPATIBLE",
+            f"parent model {parent} cannot be loaded for optimizer validation: {exc}",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+
+    named = list(model.named_parameters())
+    decay = [param for _, param in named if param.ndim >= 2]
+    no_decay = [param for _, param in named if param.ndim < 2]
+    ordered = decay + no_decay
+    indices: List[int] = []
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("params"), list):
+            del model
+            return _optimizer_check_error(
+                "OPTIMIZER_STATE_INCOMPATIBLE",
+                f"optimizer state for parent {parent} has an invalid parameter group",
+                parent,
+                optimizerPath=str(optimizer_path),
+            )
+        for index in group["params"]:
+            if not isinstance(index, int) or isinstance(index, bool):
+                del model
+                return _optimizer_check_error(
+                    "OPTIMIZER_STATE_INCOMPATIBLE",
+                    f"optimizer state for parent {parent} has a non-integer parameter index",
+                    parent,
+                    optimizerPath=str(optimizer_path),
+                )
+            indices.append(index)
+    if sorted(indices) != list(range(len(ordered))):
+        del model
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_INCOMPATIBLE",
+            f"optimizer parameter groups do not match parent {parent}'s {len(ordered)} parameters",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+
+    for raw_index, entry in state.items():
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            del model
+            return _optimizer_check_error(
+                "OPTIMIZER_STATE_INCOMPATIBLE",
+                f"optimizer state for parent {parent} has a non-integer state key",
+                parent,
+                optimizerPath=str(optimizer_path),
+            )
+        if index < 0 or index >= len(ordered) or not isinstance(entry, dict):
+            del model
+            return _optimizer_check_error(
+                "OPTIMIZER_STATE_INCOMPATIBLE",
+                f"optimizer state for parent {parent} references an unknown parameter {index}",
+                parent,
+                optimizerPath=str(optimizer_path),
+            )
+        for field in ("exp_avg", "exp_avg_sq"):
+            tensor = entry.get(field)
+            if tensor is None or not hasattr(tensor, "shape") or tuple(tensor.shape) != tuple(ordered[index].shape):
+                del model
+                return _optimizer_check_error(
+                    "OPTIMIZER_STATE_INCOMPATIBLE",
+                    f"optimizer {field} for parameter {index} does not match parent {parent}",
+                    parent,
+                    optimizerPath=str(optimizer_path),
+                )
+        if "step" not in entry:
+            del model
+            return _optimizer_check_error(
+                "OPTIMIZER_STATE_INCOMPATIBLE",
+                f"optimizer state for parent {parent} is missing a step counter",
+                parent,
+                optimizerPath=str(optimizer_path),
+            )
+    if len(state) != len(ordered):
+        del model
+        return _optimizer_check_error(
+            "OPTIMIZER_STATE_INCOMPATIBLE",
+            f"optimizer state for parent {parent} covers {len(state)} of {len(ordered)} parameters",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
+
+    del model
+    rng_state = blob.get("rngState")
+    rng_present = isinstance(rng_state, dict) and {"python", "numpy", "torch"} <= set(rng_state)
+    return {
+        "ok": True,
+        "verb": "optimizer-check",
+        "parentVersion": parent,
+        "parentPath": str(parent_dir),
+        "optimizerPath": str(optimizer_path),
+        "optimizerSha256": _sha256_file(optimizer_path),
+        "optimizerSteps": steps,
+        "stateTensors": len(state),
+        "paramGroups": len(groups),
+        "modelParameters": len(ordered),
+        "rngStatePresent": rng_present,
+        "availableFields": ["optimizer"] + (["rngState"] if rng_present else []),
+        "notCarriedFields": ["order", "cursor"],
+    }
+
+
 def cmd_train(args: argparse.Namespace) -> Dict[str, Any]:
     """Phase 1 check 5: real optimization, published atomically or not at all.
 
@@ -568,15 +770,34 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
     optimizer_state = None
     carry_optimizer_state = None
     carry_optimizer_from = None
+    carry_rng_state = None
     if getattr(args, "carry_optimizer", False):
         if args.resume_from:
             raise ValueError("--carry-optimizer and --resume-from are mutually exclusive")
         carry_path = root / "_runs" / f"{parent}.train-state.pt"
+        require_parent_optimizer = bool(getattr(args, "require_parent_optimizer", False))
         if carry_path.is_file():
-            blob = train_mod.load_train_state(carry_path)
-            carry_optimizer_state = blob["optimizer"]
-            carry_optimizer_from = parent
-            _log(f"carrying optimizer moments from working parent {parent}")
+            try:
+                blob = train_mod.load_train_state(carry_path)
+                optimizer_blob = blob.get("optimizer")
+                if not isinstance(optimizer_blob, dict) or not optimizer_blob.get("state") or not optimizer_blob.get("param_groups"):
+                    raise ValueError("optimizer state has no state/param_groups")
+            except Exception as exc:
+                if require_parent_optimizer:
+                    raise ValueError(
+                        f"required optimizer state for parent {parent} is corrupt or incompatible: {exc}"
+                    ) from exc
+                _log(f"optimizer state for working parent {parent} is unusable ({exc}); starting a fresh optimizer")
+            else:
+                carry_optimizer_state = optimizer_blob
+                carry_optimizer_from = parent
+                if getattr(args, "carry_rng_state", False):
+                    rng = blob.get("rngState")
+                    if isinstance(rng, dict) and {"python", "numpy", "torch"} <= set(rng):
+                        carry_rng_state = rng
+                _log(f"carrying optimizer moments from parent {parent}")
+        elif require_parent_optimizer:
+            raise ValueError(f"required optimizer state is missing for parent {parent}: {carry_path}")
         else:
             _log(f"no optimizer state for working parent {parent}; starting a fresh optimizer")
 
@@ -614,6 +835,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             resume=resume_state,
             optimizer_state=optimizer_state,
             carry_optimizer_state=carry_optimizer_state,
+            carry_rng_state=carry_rng_state,
             log=_log,
             telemetry=emit_telemetry,
             telemetry_interval_ms=telemetry_interval_ms,
@@ -691,6 +913,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
     if carry_optimizer_from:
         train_state["carryOptimizerFrom"] = carry_optimizer_from
         train_state["carryOptimizerState"] = "parent-optimizer-moments"
+    if carry_rng_state is not None:
+        train_state["carryRngState"] = "parent-rng-state"
 
     min_steps = int(getattr(args, "min_steps", 0) or 0)
     if min_steps > 0 and result.steps < min_steps:
@@ -2420,7 +2644,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="carry AdamW moments from the parent's _runs/<parent>.train-state.pt "
         "when continuing a working checkpoint across a different corpus",
     )
+    sp.add_argument(
+        "--require-parent-optimizer",
+        dest="require_parent_optimizer",
+        action="store_true",
+        help="fail closed if the selected parent has no usable optimizer state; "
+        "intended for explicit stable-parent continuation",
+    )
+    sp.add_argument(
+        "--carry-rng-state",
+        dest="carry_rng_state",
+        action="store_true",
+        help="also restore the parent's recorded RNG state when carrying optimizer moments",
+    )
     sp.set_defaults(func=cmd_train)
+
+    sp = sub.add_parser(
+        "optimizer-check",
+        help="validate an explicit parent's optimizer continuation state (read-only)",
+    )
+    sp.add_argument("--parent", required=True, help="committed parent version whose optimizer state is checked")
+    sp.add_argument("--out", default=str(store_root()))
+    sp.set_defaults(func=cmd_optimizer_check)
 
     sp = sub.add_parser(
         "corpus-info",
