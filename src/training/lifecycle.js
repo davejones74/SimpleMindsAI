@@ -964,6 +964,7 @@ export async function executeFullRun({
           localStepsCompleted: optimizerCarryProvenance?.localStepsCompleted ?? optimizerCarryProvenance?.optimizerSteps ?? null,
           adamwStepCounter: optimizerCarryProvenance?.adamwStepCounter ?? null,
           adamwStepCounterConsistent: optimizerCarryProvenance?.adamwStepCounterConsistent ?? null,
+          adamwStepCounterValues: optimizerCarryProvenance?.adamwStepCounterValues ?? null,
           carriedFields: optimizerCarryProvenance?.availableFields ?? ["optimizer"],
           notCarriedFields: optimizerCarryProvenance?.notCarriedFields ?? [],
         }
@@ -980,6 +981,7 @@ export async function executeFullRun({
           localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
           adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
           adamwStepCounterConsistent: optimizerCarryRecord.adamwStepCounterConsistent,
+          adamwStepCounterValues: optimizerCarryRecord.adamwStepCounterValues,
           semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
         }
       : null;
@@ -1471,6 +1473,7 @@ export async function executeFullRun({
         localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
         adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
         adamwStepCounterConsistent: optimizerCarryRecord.adamwStepCounterConsistent,
+        adamwStepCounterValues: optimizerCarryRecord.adamwStepCounterValues,
         semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
       };
       manifest = await updateManifest(manifestPath, manifest, {
