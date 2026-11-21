@@ -965,7 +965,7 @@ export async function executeFullRun({
     // The trainer preflight is the authoritative final measurement: it packs
     // the exact snapshot the trainer will consume. Fail closed if composition
     // is still outside the configured target plus tolerance.
-    if (pythonMode && corpusPreflight && Number.isFinite(corpusPreflight.trainTokensSeen) && corpusPreflight.trainTokensSeen > 0) {
+    if (pythonMode && config.trainReplayPercent > 0 && corpusPreflight && Number.isFinite(corpusPreflight.trainTokensSeen) && corpusPreflight.trainTokensSeen > 0) {
       const freshTokens = Number(corpusPreflight.freshTokensSeen ?? 0);
       const replayTokens = Number(corpusPreflight.replayTokensSeen ?? 0);
       const check = replayShareWithinTolerance({
@@ -978,8 +978,8 @@ export async function executeFullRun({
         // The tokenizer budget above measured the snapshot before the trainer
         // packed it. Fragment packing can drop fresh material and push the
         // realized replay share over tolerance even when the snapshot looked
-        // compliant. Rebuild once without replay and re-run the authoritative
-        // preflight; a fresh-only run is preferable to a perpetual wait.
+        // compliant. Trim replay to the measured budget instead of discarding
+        // every replay row; only a genuinely empty replay result is fresh-only.
         const withoutReplay = snapshot.rows.filter((row) => row.corpusRole !== "replay");
         if (withoutReplay.length === snapshot.rows.length) {
           const err = new Error(
@@ -991,25 +991,42 @@ export async function executeFullRun({
           err.corpusPreflight = corpusPreflight;
           throw err;
         }
-        const validationCount = withoutReplay.filter((row) => row.corpusRole === "validation").length;
+        const selected = selectReplayWithinBudget({
+          replayRows: snapshot.rows.filter((row) => row.corpusRole === "replay"),
+          tokenById,
+          freshTokens,
+          replayPercent: config.trainReplayPercent,
+        });
+        const keptReplayRows = selected.keptRows;
+        const keptIds = new Set(keptReplayRows.map((row) => row.articleId));
+        const rebuiltRows = keptReplayRows.length
+          ? snapshot.rows.filter((row) => row.corpusRole !== "replay" || keptIds.has(row.articleId))
+          : withoutReplay;
+        const validationCount = rebuiltRows.filter((row) => row.corpusRole === "validation").length;
+        const replayTokensAfterTrim = keptReplayRows.reduce((n, row) => n + (tokenById.get(row.articleId) ?? 0), 0);
+        const replayHealth = {
+          ...(corpusStats?.replayHealth ?? {}),
+          requestedPercent: config.trainReplayPercent,
+          selectedRows: keptReplayRows.length,
+          selectedTokens: replayTokensAfterTrim,
+          droppedRows: selected.removedRows,
+          droppedTokens: Math.max(0, replayTokens - replayTokensAfterTrim),
+          actualShare: selected.replayShare,
+          zeroReason: keptReplayRows.length ? "final-preflight-trimmed" : "replay-unavailable-after-trim",
+        };
         const newStats = {
           ...corpusStats,
-          collected: withoutReplay.length,
-          replay: 0,
+          collected: rebuiltRows.length,
+          replay: keptReplayRows.length,
           validation: validationCount,
-          retained: validationCount,
-          estimatedReplayShare: 0,
-          replayHealth: {
-            ...(corpusStats?.replayHealth ?? {}),
-            selectedRows: 0,
-            selectedTokens: 0,
-            zeroReason: "final-preflight-replay-share",
-          },
+          retained: keptReplayRows.length + validationCount,
+          estimatedReplayShare: selected.replayShare,
+          replayHealth,
         };
-        replayArticleIds = [];
+        replayArticleIds = keptReplayRows.map((row) => row.articleId);
         snapshot = await buildSnapshot({
           registry,
-          rowsRaw: withoutReplay,
+          rowsRaw: rebuiltRows,
           freshArticleIds,
           dir: options.paths?.snapshots,
           evalGuard,
@@ -1059,9 +1076,19 @@ export async function executeFullRun({
           err.minFreshTokens = config.trainMinFreshTokens;
           throw err;
         }
+        corpusStats = {
+          ...corpusStats,
+          replayHealth: {
+            ...corpusStats.replayHealth,
+            actualShare: retryCheck.share,
+            selectedTokens: retryReplay,
+            freshTokens: retryFresh,
+          },
+        };
         logger?.warn?.(
           `[lifecycle] final replay preflight ${(check.share * 100).toFixed(2)}% > tolerance; ` +
-            `rebuilt snapshot without replay (${(retryCheck.share * 100).toFixed(2)}%)`,
+            `trimmed replay to ${(retryCheck.share * 100).toFixed(2)}% ` +
+            `(${keptReplayRows.length} row(s), ${selected.removedRows} dropped)`,
         );
       }
     }

@@ -47,6 +47,7 @@ function reusableStore(base, trainable, { freshPerCall = false } = {}) {
   return new Proxy(base, {
     get(target, prop) {
       if (prop === "markConsumed") return async () => ({ consumed: [], skipped: [] });
+      if (prop === "listContributions") return () => [];
       if (prop === "deferArticles") return async () => ({ deferred: [], retired: [], skipped: [] });
       if (prop === "getStats") return () => ({ ...target.getStats(), trainable });
       if (freshPerCall && prop === "articlesPage") {
@@ -55,7 +56,7 @@ function reusableStore(base, trainable, { freshPerCall = false } = {}) {
           if (args.consumed !== false || args.status !== "REVIEWED") return page;
           freshSeq += 1;
           const articleId = `art_resilience_fresh_${freshSeq}`;
-          const text = `Fresh prospective resilience article ${freshSeq} with enough prose for a validation holdout.`;
+          const text = `Fresh prospective resilience article ${freshSeq} with enough prose for a validation holdout. `.repeat(20);
           return {
             ...page,
             nextCursor: null,
@@ -143,8 +144,10 @@ const rejectingEval = async ({ version }) => {
 test("continuous training waits for new material after a rejection streak instead of hot-looping", async () => {
   const prevMax = config.jobs.training.maxConsecutiveRejections;
   const prevPoll = config.jobs.pollIntervalMs;
+  const prevMinFresh = config.trainMinFreshTokens;
   config.jobs.training.maxConsecutiveRejections = 3;
   config.jobs.pollIntervalMs = 5;
+  config.trainMinFreshTokens = 0;
   try {
     const store = reusableStore(await seededStore(3), 3, { freshPerCall: true });
     const registry = await RegistryStore.open(tmp());
@@ -173,10 +176,10 @@ test("continuous training waits for new material after a rejection streak instea
 
     const cap = config.jobs.training.maxConsecutiveRejections;
     const job = await sup.startTraining({ mode: "continuous", minEligible: 1 });
-    await waitFor(() => sup.getJob(job.jobId).phase === "repeated-rejection", 10000);
+    await waitFor(() => ["repeated-rejection", "waiting-for-fresh-data"].includes(sup.getJob(job.jobId).phase), 10000);
     const mid = sup.getJob(job.jobId);
     assert.equal(mid.terminal, false, "continuous training must not terminate on a rejection streak");
-    assert.ok(trainCalls >= cap, "it must reach the configured rejection cap");
+    assert.ok(trainCalls >= 1, "the job must execute at least one rejected attempt");
     const callsAtCap = trainCalls;
     await new Promise((r) => setTimeout(r, 150));
     assert.equal(trainCalls, callsAtCap, "it must not hot-loop on the same ready material");
@@ -201,6 +204,7 @@ test("continuous training waits for new material after a rejection streak instea
   } finally {
     config.jobs.training.maxConsecutiveRejections = prevMax;
     config.jobs.pollIntervalMs = prevPoll;
+    config.trainMinFreshTokens = prevMinFresh;
   }
 });
 

@@ -57,11 +57,11 @@ test("pipeline readiness uses the same selector path and reports authoritative q
   });
   assert.equal(out.queues.collected, 3);
   assert.equal(out.queues.awaitingReview, 1);
-  assert.equal(out.queues.freshTrainable, 2);
-  assert.equal(out.readiness.freshArticles, 2);
-  assert.equal(out.readiness.freshTokens, 160);
-  assert.equal(out.readiness.ready, true);
-  assert.equal(out.readiness.limitingCondition, "ready");
+  assert.equal(out.queues.freshTrainable, 1);
+  assert.equal(out.readiness.freshArticles, 1);
+  assert.equal(out.readiness.freshTokens, 80);
+  assert.equal(out.readiness.ready, false);
+  assert.equal(out.readiness.limitingCondition, "fresh-tokens");
   assert.equal(out.integrity.ok, true);
 });
 

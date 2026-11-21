@@ -301,6 +301,18 @@ export function collectRowsFromArticles(
   let retained = 0;
   const qualityExcludedReasons = new Map();
   const qualityExcludedSamples = [];
+  // A rejected/inconclusive batch is deferred, not consumed. Without this
+  // ledger check its members remain REVIEWED/unconsumed and can be selected
+  // again as "fresh". Treat every previously selected fresh ID as non-fresh;
+  // it remains available through the explicit replay path.
+  const attemptedFreshIds = new Set();
+  const contributionRows = typeof store.listContributions === "function"
+    ? store.listContributions()
+    : (Array.isArray(store.contributions) ? store.contributions : []);
+  for (const record of contributionRows) {
+    for (const id of record?.freshArticleIds ?? []) attemptedFreshIds.add(id);
+  }
+  let attemptedFreshExcluded = 0;
 
   const drain = (consumed, target, { replayOnlyOnly = false, preferUnexposed = null } = {}) => {
     const preferred = [];
@@ -323,6 +335,11 @@ export function collectRowsFromArticles(
         // REVIEWED rows whose fresh retries are exhausted (they re-enter only
         // through the replay pool); a consumed row is REVIEWED by status filter.
         if (!consumed && !replayOnlyOnly && !isTrainable(a)) continue;
+        // Explicit bounded retries are intentional: a deferred batch with a
+        // finite retry count may be retried as fresh until it becomes replayOnly.
+        // Only silent reuse of an old attempted article is excluded.
+        const explicitFreshRetry = Number(a.deferralRetries) > 0 && a.replayOnly !== true;
+        if (!consumed && !replayOnlyOnly && attemptedFreshIds.has(a.articleId) && !explicitFreshRetry) { attemptedFreshExcluded += 1; continue; }
         if (evalGuard?.contains?.(a)) continue;
         if (!consumed && !replayOnlyOnly) {
           freshCandidates.push(a);
@@ -448,7 +465,7 @@ export function collectRowsFromArticles(
   let validationRows = [];
   if (includeConsumed) {
     const remaining = Math.max(0, limit - rows.length);
-    for (const a of drainReplayPool(store, { target: remaining }).filter(reuseEligible).filter((a) => !evalGuard?.contains?.(a))) {
+    for (const a of drainReplayPool(store, { target: remaining, extraIds: attemptedFreshIds }).filter(reuseEligible).filter((a) => !evalGuard?.contains?.(a))) {
       rows.push(rowForArticle(a));
       retained += 1;
     }
@@ -457,13 +474,23 @@ export function collectRowsFromArticles(
     const needValidation = validationBlocks > 0 && !deferValidationPartition;
     if (needReplay || needValidation) {
       const poolLimit = Math.max(512, limit * 4);
+      const freshChars = chosenFresh.reduce((n, a) => n + String(a.text ?? "").length, 0);
+      const replayCharTarget = needReplay && pct > 0
+        ? Math.ceil((freshChars * pct) / (100 - pct) * 1.25)
+        : 0;
       // The replay reservoir is consumed REVIEWED material plus replay-only
       // material whose fresh retries were exhausted (W3): rejected candidate
       // weights never delete the source knowledge. Re-check the SAME
       // deterministic gates on the text before any of it can re-enter training:
       // a historical non-English or corrupted article must not bypass the policy
       // merely because it was consumed (or deferred) before the gate existed.
-      const pool = drainReplayPool(store, { target: poolLimit })
+      // Extra IDs are previously attempted fresh documents that were deferred,
+      // not consumed; they are intentional replay candidates, never fresh again.
+      const pool = drainReplayPool(store, {
+        target: replayCharTarget > 0 ? 0 : poolLimit,
+        tokenTarget: replayCharTarget,
+        extraIds: attemptedFreshIds,
+      })
         .filter(reuseEligible)
         .filter((a) => !evalGuard?.contains?.(a));
       replayPoolSize = pool.length;
@@ -613,22 +640,41 @@ function drainArticlePool(store, {
  * Includes consumed REVIEWED rows and explicitly replay-eligible retired rows.
  * Fresh/trainable rows are not returned here.
  */
-function drainReplayPool(store, { target = 0 } = {}) {
+function drainReplayPool(store, { target = 0, tokenTarget = 0, extraIds = null, maxRecords = 50000 } = {}) {
   const out = [];
+  const seen = new Set();
   let cursor = null;
   let guard = 0;
-  while (out.length < target && guard++ < 200) {
+  let tokens = 0;
+  while (out.length < maxRecords && (out.length < target || (tokenTarget > 0 && tokens < tokenTarget)) && guard++ < 400) {
     const source = typeof store.replayPoolPage === "function"
       ? store.replayPoolPage({ after: cursor, limit: 200 })
       : store.articlesPage({ after: cursor, limit: 200, replayEligibleOnly: true });
     const { items, nextCursor } = source;
     for (const article of items) {
       if (!(article.consumedAt || article.replayOnly === true)) continue;
+      if (seen.has(article.articleId)) continue;
+      seen.add(article.articleId);
       out.push(article);
-      if (out.length >= target) break;
+      tokens += String(article.rawText ?? article.text ?? "").length;
+      if (out.length >= maxRecords) break;
+      if (target > 0 && tokenTarget <= 0 && out.length >= target) break;
+      if (tokenTarget > 0 && tokens >= tokenTarget && target <= 0) break;
     }
     if (!nextCursor) break;
     cursor = nextCursor;
+  }
+  // Include previously attempted fresh documents that were deferred rather
+  // than consumed. They are valid replay candidates even though the store's
+  // replayPoolPage does not yet classify them as replay.
+  if (extraIds && typeof store.getArticle === "function") {
+    for (const id of extraIds) {
+      if (seen.has(id)) continue;
+      const article = store.getArticle(id);
+      if (!article) continue;
+      seen.add(id);
+      out.push(article);
+    }
   }
   return out;
 }
@@ -659,19 +705,24 @@ export function collectRawTextRowsFromArticles(
   const historicallyExposed = historicalArticleIds instanceof Set
     ? historicalArticleIds
     : new Set(historicalArticleIds ?? []);
+  const attemptedFreshIds = new Set();
+  const contributionRows = typeof store.listContributions === "function"
+    ? store.listContributions()
+    : (Array.isArray(store.contributions) ? store.contributions : []);
+  for (const record of contributionRows) for (const id of record?.freshArticleIds ?? []) attemptedFreshIds.add(id);
   const freshPool = drainArticlePool(store, {
     consumed: false,
     target: limit,
     requireTrainable: true,
     preferUnexposed: historicallyExposed.size > 0 ? historicallyExposed : null,
-  });
+  }).filter((a) => !attemptedFreshIds.has(a.articleId));
   let retainedPool = [];
   let replayPool = [];
   let validationPool = [];
 
   if (includeConsumed) {
     const remaining = Math.max(0, limit - freshPool.length);
-    retainedPool = drainReplayPool(store, { target: remaining }).filter(reuseEligible);
+    retainedPool = drainReplayPool(store, { target: remaining, extraIds: attemptedFreshIds }).filter(reuseEligible);
     if (!deferValidationPartition && validationBlocks > 0 && retainedPool.length) {
       const pseudo = retainedPool.map((article) => ({
         articleId: article.articleId,
@@ -686,7 +737,13 @@ export function collectRawTextRowsFromArticles(
     const pct = Math.max(0, Math.min(99, Number(replayPercent) || 0));
     if (pct > 0 || validationBlocks > 0) {
       const poolLimit = Math.max(512, limit * 4);
-      const pool = drainReplayPool(store, { target: poolLimit })
+      const freshChars = freshPool.reduce((n, a) => n + String(a.rawText ?? a.text ?? "").length, 0);
+      const replayCharTarget = pct > 0 ? Math.ceil((freshChars * pct) / (100 - pct) * 1.25) : 0;
+      const pool = drainReplayPool(store, {
+        target: replayCharTarget > 0 ? 0 : poolLimit,
+        tokenTarget: replayCharTarget,
+        extraIds: attemptedFreshIds,
+      })
         .filter(reuseEligible)
         .filter((a) => !evalGuard?.contains?.(a));
       if (pct > 0) {

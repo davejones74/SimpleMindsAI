@@ -476,10 +476,15 @@ export const config = {
   trainPreflightTokenizer: bool("TRAIN_PREFLIGHT_TOKENIZER", false),
   trainRequireMissionFocus: bool("TRAIN_REQUIRE_MISSION_FOCUS", false),
   trainRequireProseQuality: bool("TRAIN_REQUIRE_PROSE_QUALITY", false),
-  // Replay share of the training corpus by token estimate. 0 disables replay.
-  // Target replay share by estimated tokens. The tokenizer reports the actual
-  // share; tune this only after the per-run replay diagnostics have been audited.
-  trainReplayPercent: num("TRAIN_REPLAY_PERCENT", 20),
+  // Replay is a separately auditable training policy. The requested percentage
+  // is retained even while selection is disabled so deployment of the corrected
+  // replay code cannot silently activate a latent replay mixture.
+  trainReplaySelectionEnabled: bool("TRAIN_REPLAY_SELECTION_ENABLED", false),
+  trainReplayRequestedPercent: num("TRAIN_REPLAY_PERCENT", 20),
+  // Effective selector value. 0 means "fresh-only" for this deployment.
+  trainReplayPercent: bool("TRAIN_REPLAY_SELECTION_ENABLED", false)
+    ? num("TRAIN_REPLAY_PERCENT", 20)
+    : 0,
   // Permitted percentage-point overshoot of the replay target, measured on
   // actual tokenizer tokens at the final training corpus. Beyond this the run
   // fails closed rather than training with an invalid mix.

@@ -352,6 +352,10 @@ export async function buildKnowledgePipeline({
       selectorFreshTokens,
       selectorFreshArticleIds,
       selectionVersion: SELECTION_VERSION,
+      replaySelectionEnabled: Boolean(config.trainReplaySelectionEnabled),
+      replayRequestedPercent: Number(config.trainReplayRequestedPercent ?? config.trainReplayPercent ?? 0),
+      replayEffectivePercent: Number(config.trainReplayPercent ?? 0),
+      replayShareOfTotalTokens: (freshTokens + replayTokens) > 0 ? replayTokens / (freshTokens + replayTokens) : 0,
       selectionSource: useSnapshot ? "pending-snapshot" : "selector",
       selectionAt: useSnapshot ? snapshotSelection.at : null,
       lastSnapshot: snapshotSelection ? {
