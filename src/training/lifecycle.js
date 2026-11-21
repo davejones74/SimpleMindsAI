@@ -1006,7 +1006,8 @@ export async function executeFullRun({
         const replayTokensAfterTrim = keptReplayRows.reduce((n, row) => n + (tokenById.get(row.articleId) ?? 0), 0);
         const replayHealth = {
           ...(corpusStats?.replayHealth ?? {}),
-          requestedPercent: config.trainReplayPercent,
+          requestedPercent: config.trainReplayRequestedPercent,
+          selectionEnabled: config.trainReplaySelectionEnabled,
           selectedRows: keptReplayRows.length,
           selectedTokens: replayTokensAfterTrim,
           droppedRows: selected.removedRows,

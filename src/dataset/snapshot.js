@@ -582,6 +582,15 @@ export function collectRowsFromArticles(
       freshDistinctSources,
       freshTopSourceShare,
       sourceCapRemoved: capped.removed.length,
+      attemptedFreshExcluded,
+      attemptedFreshIds: attemptedFreshIds.size,
+      replayShareOfTotalTokens: (() => {
+        const training = rows.filter((r) => r.corpusRole !== "validation");
+        const total = training.reduce((n, r) => n + estimateTokenCount(r.text), 0);
+        return total
+          ? replayRows.reduce((n, r) => n + estimateTokenCount(r.text), 0) / total
+          : 0;
+      })(),
       ...([...qualityExcludedReasons.values()].reduce((n, v) => n + v, 0) > 0
         ? {
             contentQualityExcluded: [...qualityExcludedReasons.values()].reduce((n, v) => n + v, 0),
@@ -591,6 +600,8 @@ export function collectRowsFromArticles(
         : {}),
       replayHealth: {
         targetPercent: pct,
+        requestedPercent: Number(config.trainReplayRequestedPercent ?? pct),
+        selectionEnabled: Boolean(config.trainReplaySelectionEnabled),
         eligiblePool: replayPoolSize,
         selectedRows: replayRows.length,
         selectedTokens: replayRows.reduce((n, r) => n + estimateTokenCount(r.text), 0),
