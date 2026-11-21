@@ -270,9 +270,11 @@ export function pythonTrainer({
      * explicit parent. This runs before the lifecycle builds a snapshot, so a
      * missing or unusable state cannot consume fresh material or create a run.
      */
-    async validateParentOptimizer({ version, path: parentPath = null } = {}) {
+    async validateParentOptimizer({ version, path: parentPath = null, requireRngState = false } = {}) {
       if (!version) throw new Error("validateParentOptimizer requires a version");
-      const out = await run(["optimizer-check", "--parent", String(version)], {
+      const args = ["optimizer-check", "--parent", String(version)];
+      if (requireRngState) args.push("--carry-rng-state");
+      const out = await run(args, {
         store,
         bin,
         timeoutMs,
@@ -403,6 +405,16 @@ export function pythonTrainer({
         // (fail the job).
         err.code = out.code ?? (out.kind === "insufficient_corpus" ? "INSUFFICIENT_CORPUS" : undefined);
         err.pythonKind = out.kind ?? null;
+        for (const key of [
+          "carryRngState",
+          "rngStatePresent",
+          "rngStateRestored",
+          "rngStateUnconfirmed",
+          "rngStateSourceVersion",
+          "rngStateSourceSha256",
+        ]) {
+          if (out[key] !== undefined) err[key] = out[key];
+        }
         throw err;
       }
 
@@ -416,6 +428,17 @@ export function pythonTrainer({
         published: out.published !== false,
         carryOptimizerFrom: out.carryOptimizerFrom ?? null,
         optimizerMode: out.optimizerMode ?? null,
+        carryRngState: out.carryRngState ?? false,
+        rngStatePresent: out.rngStatePresent ?? false,
+        rngStateRestored: out.rngStateRestored ?? false,
+        rngStateUnconfirmed: out.rngStateUnconfirmed ?? false,
+        rngStateSourceVersion: out.rngStateSourceVersion ?? null,
+        rngStateSourceSha256: out.rngStateSourceSha256 ?? null,
+        localStepsCompleted: out.localStepsCompleted ?? out.stepsCompleted ?? null,
+        adamwStepCounter: out.adamwStepCounter ?? null,
+        adamwStepCounterConsistent: out.adamwStepCounterConsistent ?? null,
+        adamwStepCounterValues: out.adamwStepCounterValues ?? null,
+        adamwStepCounterEntries: out.adamwStepCounterEntries ?? null,
         parentVersion: out.parentVersion ?? parentVersion,
         trainingRunId: out.trainingRunId ?? null,
         nodeRunId: out.nodeRunId ?? runId ?? null,

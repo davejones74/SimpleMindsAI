@@ -229,6 +229,8 @@ export async function executeFullRun({
   let validationBank = null;
   let explicitParentBaseline = null;
   let optimizerCarryProvenance = null;
+  let optimizerCarryRecord = null;
+  let optimizerStepSemantics = null;
   let snapshot = null;
   let trainingResult = null;
   let baselineResult = null;
@@ -266,6 +268,7 @@ export async function executeFullRun({
         optimizerCarryProvenance = await t.validateParentOptimizer({
           version: explicitParentBaseline.version,
           path: explicitParentBaseline.path,
+          requireRngState: true,
         });
       } catch (err) {
         if (!err.code) err.code = "OPTIMIZER_STATE_INVALID";
@@ -943,7 +946,7 @@ export async function executeFullRun({
     const optimizerParentVersion = optimizerCarryMode === "none"
       ? null
       : (trainingBaseline?.version ?? null);
-    const optimizerCarryRecord = carryOptimizerFromParent
+    optimizerCarryRecord = carryOptimizerFromParent
       ? {
           required: true,
           mode: "explicit-parent",
@@ -952,7 +955,15 @@ export async function executeFullRun({
           sourceSha256: optimizerCarryProvenance?.optimizerSha256 ?? null,
           stepsCompleted: optimizerCarryProvenance?.optimizerSteps ?? null,
           stateTensors: optimizerCarryProvenance?.stateTensors ?? null,
+          rngStateRequested: true,
           rngStatePresent: optimizerCarryProvenance?.rngStatePresent ?? false,
+          rngStateRestored: null,
+          rngStateUnconfirmed: true,
+          rngStateSourceVersion: trainingBaseline?.version ?? null,
+          rngStateSourceSha256: optimizerCarryProvenance?.rngStateSourceSha256 ?? null,
+          localStepsCompleted: optimizerCarryProvenance?.localStepsCompleted ?? optimizerCarryProvenance?.optimizerSteps ?? null,
+          adamwStepCounter: optimizerCarryProvenance?.adamwStepCounter ?? null,
+          adamwStepCounterConsistent: optimizerCarryProvenance?.adamwStepCounterConsistent ?? null,
           carriedFields: optimizerCarryProvenance?.availableFields ?? ["optimizer"],
           notCarriedFields: optimizerCarryProvenance?.notCarriedFields ?? [],
         }
@@ -964,6 +975,14 @@ export async function executeFullRun({
             carriedFields: ["optimizer"],
           }
         : null;
+    optimizerStepSemantics = optimizerCarryRecord
+      ? {
+          localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
+          adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
+          adamwStepCounterConsistent: optimizerCarryRecord.adamwStepCounterConsistent,
+          semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
+        }
+      : null;
 
     // ---- corpus preflight (Python path only) ----
     // A snapshot shorter than one `--seq-len` block cannot train. Sizing it here
@@ -1201,6 +1220,7 @@ export async function executeFullRun({
       optimizerParentVersion,
       optimizerCarryMode,
       optimizerCarry: optimizerCarryRecord,
+      optimizerStepSemantics,
       workingRollback,
       datasetId: snapshot.manifest.datasetId,
       datasetVersion: snapshot.manifest.datasetVersion,
@@ -1290,6 +1310,7 @@ export async function executeFullRun({
       optimizerParentVersion,
       optimizerCarryMode,
       optimizerCarry: optimizerCarryRecord,
+      optimizerStepSemantics,
       workingRollback,
       workingDecision: null,
       workingVersion: null,
@@ -1429,6 +1450,34 @@ export async function executeFullRun({
         validationPolicy,
       },
     });
+
+    if (optimizerCarryRecord) {
+      const actualRng = {
+        rngStateRequested: trainingResult.carryRngState ?? true,
+        rngStatePresent: trainingResult.rngStatePresent === true,
+        rngStateRestored: trainingResult.rngStateRestored === true,
+        rngStateUnconfirmed: trainingResult.rngStateUnconfirmed === true,
+        rngStateSourceVersion: trainingResult.rngStateSourceVersion ?? trainingBaseline?.version ?? null,
+        rngStateSourceSha256: trainingResult.rngStateSourceSha256 ?? optimizerCarryRecord.rngStateSourceSha256 ?? null,
+      };
+      optimizerCarryRecord = {
+        ...optimizerCarryRecord,
+        ...actualRng,
+        localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
+        adamwStepCounter: trainingResult.adamwStepCounter ?? null,
+        adamwStepCounterConsistent: trainingResult.adamwStepCounterConsistent ?? null,
+      };
+      optimizerStepSemantics = {
+        localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
+        adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
+        adamwStepCounterConsistent: optimizerCarryRecord.adamwStepCounterConsistent,
+        semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
+      };
+      manifest = await updateManifest(manifestPath, manifest, {
+        optimizerCarry: optimizerCarryRecord,
+        optimizerStepSemantics,
+      });
+    }
 
     if (carryOptimizerFromParent && trainingResult.carryOptimizerFrom !== trainingBaseline?.version) {
       const err = new Error(
@@ -1975,6 +2024,7 @@ export async function executeFullRun({
       optimizerParentVersion,
       optimizerCarryMode,
       optimizerCarry: optimizerCarryRecord,
+      optimizerStepSemantics,
       workingRollback,
       workingDecision: workingDecision?.decision ?? null,
       workingVersion: workingAccepted ? trainingResult.version ?? null : null,
@@ -2215,6 +2265,25 @@ export async function executeFullRun({
       }
     }
     if (runId) {
+      if (manifestPath && manifest && optimizerCarryRecord) {
+        try {
+          manifest = await updateManifest(manifestPath, manifest, {
+            status: "failed",
+            error: err.message,
+            optimizerCarry: {
+              ...optimizerCarryRecord,
+              rngStateRestored: trainingResult?.rngStateRestored === true || err.rngStateRestored === true,
+              rngStateUnconfirmed: !(trainingResult?.rngStateRestored === true || err.rngStateRestored === true),
+              rngStatePresent: trainingResult?.rngStatePresent ?? err.rngStatePresent ?? optimizerCarryRecord.rngStatePresent,
+              rngStateSourceVersion: trainingResult?.rngStateSourceVersion ?? err.rngStateSourceVersion ?? optimizerCarryRecord.rngStateSourceVersion,
+              rngStateSourceSha256: trainingResult?.rngStateSourceSha256 ?? err.rngStateSourceSha256 ?? optimizerCarryRecord.rngStateSourceSha256,
+            },
+            optimizerStepSemantics,
+          });
+        } catch (manifestErr) {
+          logger.warn && logger.warn(`[lifecycle] could not persist failed optimizer-carry manifest: ${manifestErr.message}`);
+        }
+      }
       try {
         const after = await readManifest(manifestPath);
         // Never overwrite a terminal decision the recovery path just committed.

@@ -134,6 +134,10 @@ class TrainingStepsBelowMinimum(RuntimeError):
     """The run completed fewer optimizer steps than the caller requires."""
 
 
+class RNGStateError(ValueError):
+    """The supplied RNG continuation state could not be restored."""
+
+
 @dataclass
 class TrainConfig:
     """Recorded verbatim in train state, so an instability episode can later be
@@ -302,6 +306,30 @@ def restore_rng_state(state: Dict[str, Any]) -> None:
         torch.cuda.set_rng_state_all(
             [torch.tensor(t, dtype=torch.uint8) for t in state["torchCuda"]]
         )
+
+
+def optimizer_step_summary(optimizer_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Describe AdamW step counters without inventing a single global value.
+
+    AdamW stores one step counter per parameter. All current checkpoints carry
+    the same value, but the format permits divergence; report the distribution
+    instead of silently choosing one entry.
+    """
+    state = (optimizer_state or {}).get("state") or {}
+    values: List[float] = []
+    for entry in state.values():
+        step = entry.get("step") if isinstance(entry, dict) else None
+        if hasattr(step, "item"):
+            step = step.item()
+        if isinstance(step, (int, float)) and not isinstance(step, bool):
+            values.append(float(step))
+    unique = sorted(set(values))
+    return {
+        "adamwStepCounter": unique[0] if len(unique) == 1 else None,
+        "adamwStepCounterConsistent": len(unique) == 1,
+        "adamwStepCounterValues": [int(v) if v.is_integer() else v for v in unique],
+        "adamwStepCounterEntries": len(values),
+    }
 
 
 def learning_rate_at(step: int, cfg: TrainConfig) -> float:
@@ -671,7 +699,7 @@ def train(
             try:
                 restore_rng_state(carry_rng_state)
             except Exception as exc:  # noqa: BLE001
-                raise ValueError(f"carry_rng_state is incompatible: {exc}") from exc
+                raise RNGStateError(f"carry_rng_state is incompatible: {exc}") from exc
             log("carried RNG state from the parent")
 
     if resume is not None:

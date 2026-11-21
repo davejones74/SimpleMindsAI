@@ -445,6 +445,31 @@ def _optimizer_check_error(code: str, error: str, parent: str, **extra: Any) -> 
     }
 
 
+def _rng_probe(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Exercise restore_rng_state on the real APIs, then restore the process.
+
+    The caller must treat any exception as a hard validation failure. The
+    finally block guarantees that a malformed test state cannot leave the
+    process RNG changed.
+    """
+    import torch
+
+    from . import train as train_mod
+
+    before = train_mod._jsonable_rng(train_mod.capture_rng_state())
+    try:
+        train_mod.restore_rng_state(state)
+        restored = train_mod._jsonable_rng(train_mod.capture_rng_state())
+    finally:
+        train_mod.restore_rng_state(before)
+    after = train_mod._jsonable_rng(train_mod.capture_rng_state())
+    return {
+        "restored": restored,
+        "processUnperturbed": before == after,
+        "cudaAvailable": bool(torch.cuda.is_available()),
+    }
+
+
 def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
     """Validate an explicit parent's optimizer continuation state, read-only.
 
@@ -618,6 +643,51 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
     del model
     rng_state = blob.get("rngState")
     rng_present = isinstance(rng_state, dict) and {"python", "numpy", "torch"} <= set(rng_state)
+    rng_requested = bool(getattr(args, "carry_rng_state", False))
+    rng_validated = False
+    rng_source_sha = None
+    if rng_requested:
+        if not rng_present:
+            return _optimizer_check_error(
+                "RNG_STATE_INVALID",
+                f"RNG carry was requested but parent {parent} has no complete RNG state",
+                parent,
+                optimizerPath=str(optimizer_path),
+                rngStateRequested=True,
+                rngStatePresent=False,
+            )
+        if "torchCuda" in rng_state:
+            import torch
+            if not torch.cuda.is_available():
+                return _optimizer_check_error(
+                    "RNG_STATE_UNSUPPORTED",
+                    f"parent {parent} has CUDA RNG state but this runtime has no CUDA",
+                    parent,
+                    optimizerPath=str(optimizer_path),
+                    rngStateRequested=True,
+                    rngStatePresent=True,
+                )
+        try:
+            probe = _rng_probe(rng_state)
+            if probe["restored"] != rng_state:
+                raise ValueError("restored RNG state does not match the saved state")
+            if not probe["processUnperturbed"]:
+                raise ValueError("RNG validation changed the process RNG state")
+        except Exception as exc:  # noqa: BLE001
+            return _optimizer_check_error(
+                "RNG_STATE_INVALID",
+                f"RNG state for parent {parent} cannot be restored: {exc}",
+                parent,
+                optimizerPath=str(optimizer_path),
+                rngStateRequested=True,
+                rngStatePresent=True,
+            )
+        rng_validated = True
+        rng_source_sha = hashlib.sha256(
+            json.dumps(rng_state, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    step_summary = train_mod.optimizer_step_summary(optimizer_state)
     return {
         "ok": True,
         "verb": "optimizer-check",
@@ -626,10 +696,22 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
         "optimizerPath": str(optimizer_path),
         "optimizerSha256": _sha256_file(optimizer_path),
         "optimizerSteps": steps,
+        "localStepsCompleted": steps,
+        **step_summary,
+        "optimizerStepSemantics": {
+            "localStepsCompleted": steps,
+            "adamwStepCounter": step_summary["adamwStepCounter"],
+            "adamwStepCounterConsistent": step_summary["adamwStepCounterConsistent"],
+        },
         "stateTensors": len(state),
         "paramGroups": len(groups),
         "modelParameters": len(ordered),
+        "rngStateRequested": rng_requested,
         "rngStatePresent": rng_present,
+        "rngStateValidated": rng_validated,
+        "rngStateSourceVersion": parent if rng_requested else None,
+        "rngStateSourceSha256": rng_source_sha,
+        "rngStateSha256": rng_source_sha,
         "availableFields": ["optimizer"] + (["rngState"] if rng_present else []),
         "notCarriedFields": ["order", "cursor"],
     }
@@ -771,6 +853,10 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
     carry_optimizer_state = None
     carry_optimizer_from = None
     carry_rng_state = None
+    rng_state_requested = bool(getattr(args, "carry_rng_state", False))
+    rng_state_present = False
+    rng_state_restored = False
+    rng_state_source_sha = None
     if getattr(args, "carry_optimizer", False):
         if args.resume_from:
             raise ValueError("--carry-optimizer and --resume-from are mutually exclusive")
@@ -795,11 +881,19 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                     rng = blob.get("rngState")
                     if isinstance(rng, dict) and {"python", "numpy", "torch"} <= set(rng):
                         carry_rng_state = rng
+                        rng_state_present = True
+                        rng_state_source_sha = hashlib.sha256(
+                            json.dumps(rng, sort_keys=True).encode("utf-8")
+                        ).hexdigest()
                 _log(f"carrying optimizer moments from parent {parent}")
         elif require_parent_optimizer:
             raise ValueError(f"required optimizer state is missing for parent {parent}: {carry_path}")
         else:
             _log(f"no optimizer state for working parent {parent}; starting a fresh optimizer")
+        if rng_state_requested and carry_rng_state is None:
+            raise train_mod.RNGStateError(
+                f"RNG carry was requested but parent {parent} has no valid RNG state"
+            )
 
     if args.resume_from:
         # Both halves are needed: the JSON carries the config/dataset identity the
@@ -843,6 +937,24 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             layer_activity_interval_ms=layer_activity_interval_ms,
             select_best=getattr(args, "select_best", True),
         )
+    except train_mod.RNGStateError as exc:
+        _log(f"RNG STATE INVALID, nothing published: {exc}")
+        emit_telemetry({"type": "failed", "kind": "rng_state_invalid", "error": str(exc)})
+        return {
+            "ok": False,
+            "verb": "train",
+            "published": False,
+            "parentVersion": parent,
+            "error": str(exc),
+            "kind": "rng_state_invalid",
+            "code": "RNG_STATE_INVALID",
+            "carryRngState": rng_state_requested,
+            "rngStatePresent": rng_state_present,
+            "rngStateRestored": False,
+            "rngStateUnconfirmed": False,
+            "rngStateSourceVersion": parent if rng_state_requested else None,
+            "rngStateSourceSha256": rng_state_source_sha,
+        }
     except train_mod.NumericalFailure as exc:
         # Invariant 9: a failed run must never become the active brain. Nothing has
         # been written yet, so there is nothing to roll back.
@@ -895,6 +1007,9 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             "kind": "insufficient_training_steps",
             "code": "INSUFFICIENT_TRAINING_STEPS",
         }
+
+    if rng_state_requested and carry_rng_state is not None:
+        rng_state_restored = True
 
     corpus_files = [
         {"path": str(Path(p)), "sha256": _sha256_file(Path(p))}
@@ -1066,6 +1181,14 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "staged": stage_only,
         "carryOptimizerFrom": train_state.get("carryOptimizerFrom"),
         "optimizerMode": train_state.get("optimizerMode"),
+        "carryRngState": rng_state_requested,
+        "rngStatePresent": rng_state_present,
+        "rngStateRestored": rng_state_restored,
+        "rngStateUnconfirmed": False,
+        "rngStateSourceVersion": parent if rng_state_requested else None,
+        "rngStateSourceSha256": rng_state_source_sha,
+        "localStepsCompleted": train_state.get("stepsCompleted"),
+        **train_mod.optimizer_step_summary(optimizer.state_dict()),
         "device": device,
         "checkpointDtype": str(next(model.parameters()).dtype).replace("torch.", ""),
         "wallSeconds": result.wallSeconds,
@@ -2664,6 +2787,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="validate an explicit parent's optimizer continuation state (read-only)",
     )
     sp.add_argument("--parent", required=True, help="committed parent version whose optimizer state is checked")
+    sp.add_argument(
+        "--carry-rng-state",
+        dest="carry_rng_state",
+        action="store_true",
+        help="also require and validate restore-ability of the parent RNG state",
+    )
     sp.add_argument("--out", default=str(store_root()))
     sp.set_defaults(func=cmd_optimizer_check)
 

@@ -147,6 +147,63 @@ test("pythonTrainer maps missing or corrupt optimizer state to a typed failure",
   );
 });
 
+test("pythonTrainer propagates structured RNG confirmation fields", async () => {
+  const trainOut = {
+    ok: true,
+    published: true,
+    version: "v940",
+    parentVersion: "v939",
+    carryOptimizerFrom: "v939",
+    carryRngState: true,
+    rngStatePresent: true,
+    rngStateRestored: true,
+    rngStateUnconfirmed: false,
+    rngStateSourceVersion: "v939",
+    rngStateSourceSha256: "rng-sha",
+    localStepsCompleted: 32,
+    adamwStepCounter: 2503,
+    adamwStepCounterConsistent: true,
+    datasetHash: "DATAHASH",
+  };
+  const { run } = makeFakeBrain({
+    status: { versions: [{ version: "v939", committed: true }] },
+    active: "v939",
+    train: trainOut,
+  });
+  const t = pythonTrainer({ run, device: "cpu" });
+  const res = await t.train({ datasetFile: "corpus.jsonl", runId: "run-9", configuration: { parentVersion: "v939", carryOptimizer: true, carryRngState: true } });
+  assert.equal(res.rngStateRestored, true);
+  assert.equal(res.rngStateSourceVersion, "v939");
+  assert.equal(res.rngStateSourceSha256, "rng-sha");
+  assert.equal(res.localStepsCompleted, 32);
+  assert.equal(res.adamwStepCounter, 2503);
+});
+
+test("pythonTrainer carries RNG failure fields on a failed train result", async () => {
+  const { run } = makeFakeBrain({
+    status: { versions: [{ version: "v939", committed: true }] },
+    active: "v939",
+    train: {
+      ok: false,
+      published: false,
+      kind: "rng_state_invalid",
+      code: "RNG_STATE_INVALID",
+      error: "bad rng",
+      carryRngState: true,
+      rngStatePresent: true,
+      rngStateRestored: false,
+      rngStateUnconfirmed: false,
+      rngStateSourceVersion: "v939",
+      rngStateSourceSha256: "rng-sha",
+    },
+  });
+  const t = pythonTrainer({ run, device: "cpu" });
+  await assert.rejects(
+    t.train({ datasetFile: "corpus.jsonl", runId: "run-9", configuration: { parentVersion: "v939", carryOptimizer: true, carryRngState: true } }),
+    (err) => err.code === "RNG_STATE_INVALID" && err.rngStateRestored === false && err.rngStateSourceVersion === "v939",
+  );
+});
+
 test("pythonTrainer.train fails closed when Python does not publish", async () => {
   const { run } = makeFakeBrain({
     status: { versions: [{ version: "v001", committed: true }] },

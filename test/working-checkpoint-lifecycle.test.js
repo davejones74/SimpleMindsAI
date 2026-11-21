@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -79,8 +79,8 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
       calls.resolveWorking += 1;
       return working ? { version: working, path: `/tmp/${working}`, pointer, lastGoodVersion: pointer?.lastGoodVersion ?? null } : null;
     },
-    async validateParentOptimizer({ version }) {
-      calls.optimizerChecks.push(version);
+    async validateParentOptimizer({ version, requireRngState = false }) {
+      calls.optimizerChecks.push({ version, requireRngState });
       return {
         ok: true,
         parentVersion: version,
@@ -125,6 +125,16 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
         published: false,
         parentVersion: configuration.parentVersion,
         carryOptimizerFrom: configuration.carryOptimizer ? configuration.parentVersion : null,
+        carryRngState: configuration.carryRngState === true,
+        rngStatePresent: configuration.carryRngState === true,
+        rngStateRestored: configuration.carryRngState === true,
+        rngStateUnconfirmed: false,
+        rngStateSourceVersion: configuration.carryRngState ? configuration.parentVersion : null,
+        rngStateSourceSha256: configuration.carryRngState ? `sha-${configuration.parentVersion}` : null,
+        localStepsCompleted: 4,
+        adamwStepCounter: 2471,
+        adamwStepCounterConsistent: true,
+        adamwStepCounterValues: [2471],
         finalTrainLoss: 1.0,
         finalValidationLoss: 1.0,
         initialTrainLoss: 1.2,
@@ -313,7 +323,15 @@ test("explicit stable parent carries optimizer state from that same parent, not 
     assert.equal(out.run.optimizerCarry.sourcePath, "/tmp/_runs/v939.train-state.pt");
     assert.equal(out.run.optimizerCarry.sourceSha256, "sha-v939");
     assert.deepEqual(out.run.optimizerCarry.carriedFields, ["optimizer", "rngState"]);
-    assert.deepEqual(fake.calls.optimizerChecks, ["v939"], "only the selected stable parent is inspected");
+    assert.equal(out.run.optimizerCarry.rngStateRequested, true);
+    assert.equal(out.run.optimizerCarry.rngStatePresent, true);
+    assert.equal(out.run.optimizerCarry.rngStateRestored, true);
+    assert.equal(out.run.optimizerCarry.rngStateUnconfirmed, false);
+    assert.equal(out.run.optimizerCarry.rngStateSourceVersion, "v939");
+    assert.equal(out.run.optimizerCarry.localStepsCompleted, 4);
+    assert.equal(out.run.optimizerCarry.adamwStepCounter, 2471);
+    assert.equal(out.run.optimizerStepSemantics.adamwStepCounter, 2471);
+    assert.deepEqual(fake.calls.optimizerChecks, [{ version: "v939", requireRngState: true }], "only the selected stable parent is inspected with RNG validation");
     assert.equal(fake.calls.resolveWorking, 0, "explicit parent must not consult the working pointer");
     assert.equal(fake.calls.working.length, 0, "no pointer movement");
     assert.equal(fake.calls.activate.length, 0, "no promotion in this test");
@@ -335,6 +353,7 @@ test("explicit stable-parent optimizer carry fails closed before snapshot creati
       ["OPTIMIZER_STATE_MISSING", "optimizer state is missing"],
       ["OPTIMIZER_STATE_CORRUPT", "optimizer state is corrupt"],
       ["OPTIMIZER_STATE_INCOMPATIBLE", "optimizer shape is incompatible"],
+      ["RNG_STATE_INVALID", "RNG state is corrupt"],
     ]) {
       const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
       fake.trainer.validateParentOptimizer = async () => {
@@ -363,6 +382,43 @@ test("explicit stable-parent optimizer carry fails closed before snapshot creati
       await store.close();
       await registry.close();
     }
+  });
+});
+
+test("failed RNG restoration is recorded as failed and unconfirmed", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.trainer.train = async () => {
+      const err = new Error("RNG state is corrupt");
+      err.code = "RNG_STATE_INVALID";
+      err.rngStatePresent = true;
+      err.rngStateRestored = false;
+      err.rngStateSourceVersion = "v939";
+      err.rngStateSourceSha256 = "sha-v939-rng";
+      throw err;
+    };
+    await assert.rejects(
+      executeFullRun({
+        registry,
+        options: { ...options, parentVersion: "v939", carryOptimizerFromParent: true },
+        deps: {
+          store,
+          trainer: fake.trainer,
+          evaluateLoss: fake.evaluateLoss,
+          setActive,
+          evalSeed: async () => [{ promptId: "q1", prompt: "Question one?", completion: "A complete answer." }],
+        },
+      }),
+      (err) => err.code === "RNG_STATE_INVALID",
+    );
+    const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, "run-1-manifest.json"), "utf8"));
+    assert.equal(manifest.status, "failed");
+    assert.equal(manifest.optimizerCarry.rngStateRestored, false);
+    assert.equal(manifest.optimizerCarry.rngStateUnconfirmed, true);
+    assert.equal(manifest.optimizerCarry.rngStateSourceVersion, "v939");
+    assert.equal(manifest.optimizerCarry.rngStateSourceSha256, "sha-v939-rng");
+    await store.close();
+    await registry.close();
   });
 });
 
