@@ -80,3 +80,29 @@ test("run membership and article history retain rejected-run provenance", () => 
   assert.equal(history.appearances[0].runId, "run-1");
   assert.equal(history.appearances[0].decision, "rejected");
 });
+
+test("strict observation readiness excludes attempted rows and deduplicates without using a pending snapshot", async () => {
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "s1", contentHash: "h1", consumedAt: null },
+    { articleId: "a2", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a2", sourceDomain: "example.org", fetchedContentHash: "s2", contentHash: "h2", consumedAt: null },
+    { articleId: "a3", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a3", sourceDomain: "example.org", fetchedContentHash: "s3", contentHash: "h3", consumedAt: null },
+  ];
+  const store = fakeStore(articles);
+  store.getArticle = (id) => articles.find((a) => a.articleId === id) ?? null;
+  const out = await buildKnowledgePipeline({
+    store,
+    registry: { listRuns: () => [] },
+    config: { ...config, trainMinFreshTokens: 1 },
+    tokenizerPath: "fake-tokenizer",
+    measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    pythonStorePath: "/tmp/none",
+    strictFreshOnly: true,
+  });
+  assert.equal(out.readiness.strictFreshOnly, true);
+  assert.equal(out.readiness.selectionSource, "selector");
+  assert.equal(out.readiness.replayArticles, 0);
+  assert.equal(out.readiness.replayTokens, 0);
+  assert.equal(out.readiness.strictFresh.attemptedExcluded, 1);
+  assert.equal(out.readiness.strictFresh.duplicateContentHashes, 1);
+  assert.equal(out.readiness.freshArticles, 1);
+});

@@ -80,3 +80,71 @@ test("previously attempted fresh articles cannot silently re-enter as fresh", as
     await store.close();
   }
 });
+
+test("strict fresh observation excludes every attempted article, including bounded retries", async () => {
+  const store = await ArticleStore.open(path.join(mkdtempSync(path.join(tmpdir(), "sma-strict-")), "articles"));
+  try {
+    const rejected = await store.ingestArticle({ text: prose("Rejected"), domain: "general" });
+    const inconclusive = await store.ingestArticle({ text: prose("Inconclusive"), domain: "general" });
+    const genuine = await store.ingestArticle({ text: prose("Genuine"), domain: "general" });
+    for (const a of [rejected, inconclusive, genuine]) {
+      await store.recordReview({ articleId: a.articleId, verdict: "approve", authority: "human" });
+    }
+    await store.recordTrainingContribution({ runId: "run-rejected", decision: "rejected", freshArticleIds: [rejected.articleId] });
+    await store.recordTrainingContribution({ runId: "run-inconclusive", decision: "inconclusive", freshArticleIds: [inconclusive.articleId] });
+    await store.deferArticles([rejected.articleId, inconclusive.articleId], {
+      runId: "run-rejected", maxRetries: 2, cooldownBaseMs: 0, cooldownMaxMs: 0,
+    });
+
+    const normal = collectRowsFromArticles(store, {
+      limit: 10, replayPercent: 0, validationBlocks: 0, corpusMode: "fragment",
+    });
+    assert.ok(normal.freshArticleIds.includes(rejected.articleId), "bounded retry remains selectable in normal mode");
+    assert.ok(normal.freshArticleIds.includes(inconclusive.articleId), "inconclusive bounded retry remains selectable in normal mode");
+
+    const strict = collectRowsFromArticles(store, {
+      limit: 10, replayPercent: 30, validationBlocks: 0, corpusMode: "fragment", strictFreshOnly: true,
+    });
+    assert.deepEqual(strict.freshArticleIds, [genuine.articleId]);
+    assert.equal(strict.replayArticleIds.length, 0);
+    assert.equal(strict.stats.strictFresh.attemptedExcluded, 2);
+  } finally {
+    await store.close();
+  }
+});
+
+test("strict fresh observation deduplicates content hashes and canonical URLs deterministically", () => {
+  const text = prose("Duplicate content");
+  const articles = [
+    article("a-content", text, {}),
+    article("b-content", text, {}),
+    article("c-url", prose("URL A"), {}),
+    article("d-url", prose("URL B"), {}),
+  ];
+  articles[0].sourceUrl = "https://one.example/story";
+  articles[1].sourceUrl = "https://two.example/story";
+  articles[2].sourceUrl = "https://same.example/story?utm_source=x";
+  articles[3].sourceUrl = "https://same.example/story";
+  const page = (after = null, size = 200) => {
+    const start = after ? Number(after) : 0;
+    const items = articles.slice(start, start + size);
+    return { items, nextCursor: start + size < articles.length ? String(start + size) : null };
+  };
+  const store = {
+    listContributions: () => [],
+    articlesPage: ({ after = null } = {}) => page(after),
+    getArticle: (id) => articles.find((a) => a.articleId === id) ?? null,
+  };
+  const run = () => collectRowsFromArticles(store, {
+    limit: 10, replayPercent: 0, validationBlocks: 0, corpusMode: "fragment", strictFreshOnly: true,
+  });
+  const first = run();
+  const second = run();
+  assert.deepEqual(first.freshArticleIds, second.freshArticleIds, "representative selection is deterministic");
+  assert.equal(new Set(first.freshArticleIds).size, first.freshArticleIds.length);
+  assert.equal(first.stats.strictFresh.duplicateContentHashes, 1);
+  assert.ok(first.stats.strictFresh.duplicateCanonicalUrls >= 1);
+  const rows = first.rows.filter((r) => r.corpusRole !== "validation");
+  assert.equal(new Set(rows.map((r) => r.contentHash)).size, rows.length);
+  assert.equal(new Set(rows.map((r) => r.canonicalSourceUrl).filter(Boolean)).size, rows.filter((r) => r.canonicalSourceUrl).length);
+});

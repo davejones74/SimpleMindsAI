@@ -301,7 +301,7 @@ test("explicit stable parent carries optimizer state from that same parent, not 
     fake.setLoss("v900", 10.01);
     const out = await executeFullRun({
       registry,
-      options: { ...options, parentVersion: "v939", carryOptimizerFromParent: true },
+      options: { ...options, parentVersion: "v939", carryOptimizerFromParent: true, strictFreshOnly: true },
       deps: {
         store,
         trainer: fake.trainer,

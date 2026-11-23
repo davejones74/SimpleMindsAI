@@ -262,6 +262,42 @@ export function selectValidationRows(candidates, {
  * Dedupe is by construction: the consumed and unconsumed pages never overlap
  * (the `consumed` filter is exclusive).
  */
+function strictDedupeFreshArticles(candidates) {
+  const selected = [];
+  const seenIds = new Set();
+  const seenHashes = new Set();
+  const seenUrls = new Set();
+  const metrics = {
+    duplicateArticleIds: 0,
+    duplicateContentHashes: 0,
+    duplicateCanonicalUrls: 0,
+  };
+  // Deterministic representative: lexicographically smallest article ID wins.
+  const ordered = [...candidates].sort((a, b) => String(a.articleId).localeCompare(String(b.articleId)));
+  for (const article of ordered) {
+    if (seenIds.has(article.articleId)) {
+      metrics.duplicateArticleIds += 1;
+      continue;
+    }
+    const row = rowForArticle(article);
+    const hash = contentHash(row.text);
+    const url = canonicalSourceUrl(article) || normalizeSourceUrl(article.sourceUrl) || null;
+    if (seenHashes.has(hash)) {
+      metrics.duplicateContentHashes += 1;
+      continue;
+    }
+    if (url && seenUrls.has(url)) {
+      metrics.duplicateCanonicalUrls += 1;
+      continue;
+    }
+    seenIds.add(article.articleId);
+    seenHashes.add(hash);
+    if (url) seenUrls.add(url);
+    selected.push(article);
+  }
+  return { selected, metrics };
+}
+
 export function collectRowsFromArticles(
   store,
   {
@@ -274,6 +310,7 @@ export function collectRowsFromArticles(
     deferValidationPartition = false,
     historicalArticleIds = null,
     evalGuard = null,
+    strictFreshOnly = false,
   } = {},
 ) {
   const historicallyExposed = historicalArticleIds instanceof Set
@@ -290,6 +327,7 @@ export function collectRowsFromArticles(
       corpusMode,
       deferValidationPartition,
       historicalArticleIds: historicallyExposed,
+      strictFreshOnly,
     });
   }
   let rows = [];
@@ -313,6 +351,8 @@ export function collectRowsFromArticles(
     for (const id of record?.freshArticleIds ?? []) attemptedFreshIds.add(id);
   }
   let attemptedFreshExcluded = 0;
+  let strictCandidateFreshArticles = 0;
+  let strictAttemptedExcluded = 0;
 
   const drain = (consumed, target, { replayOnlyOnly = false, preferUnexposed = null } = {}) => {
     const preferred = [];
@@ -339,7 +379,14 @@ export function collectRowsFromArticles(
         // finite retry count may be retried as fresh until it becomes replayOnly.
         // Only silent reuse of an old attempted article is excluded.
         const explicitFreshRetry = Number(a.deferralRetries) > 0 && a.replayOnly !== true;
-        if (!consumed && !replayOnlyOnly && attemptedFreshIds.has(a.articleId) && !explicitFreshRetry) { attemptedFreshExcluded += 1; continue; }
+        if (!consumed && !replayOnlyOnly && strictFreshOnly) strictCandidateFreshArticles += 1;
+        if (!consumed && !replayOnlyOnly && attemptedFreshIds.has(a.articleId)) {
+          if (strictFreshOnly) strictAttemptedExcluded += 1;
+          if (!explicitFreshRetry || strictFreshOnly) {
+            if (!strictFreshOnly) attemptedFreshExcluded += 1;
+            continue;
+          }
+        }
         if (evalGuard?.contains?.(a)) continue;
         if (!consumed && !replayOnlyOnly) {
           freshCandidates.push(a);
@@ -453,8 +500,13 @@ export function collectRowsFromArticles(
   // When the legacy full-backfill switch is on, fresh rows still win the whole
   // budget and retained rows fill only the remainder, preserving the historical
   // semantics.
-  const pct = includeConsumed ? 100 : Math.max(0, Math.min(99, Number(replayPercent) || 0));
-  const chosenFresh = allFresh.slice(0, limit);
+  const pct = strictFreshOnly
+    ? 0
+    : includeConsumed ? 100 : Math.max(0, Math.min(99, Number(replayPercent) || 0));
+  const strictDedupe = strictFreshOnly
+    ? strictDedupeFreshArticles(allFresh)
+    : { selected: allFresh, metrics: { duplicateArticleIds: 0, duplicateContentHashes: 0, duplicateCanonicalUrls: 0 } };
+  const chosenFresh = strictDedupe.selected.slice(0, limit);
   for (const a of chosenFresh) {
     rows.push(rowForArticle(a));
     fresh += 1;
@@ -463,7 +515,7 @@ export function collectRowsFromArticles(
 
   let replayRows = [];
   let validationRows = [];
-  if (includeConsumed) {
+  if (includeConsumed && !strictFreshOnly) {
     const remaining = Math.max(0, limit - rows.length);
     for (const a of drainReplayPool(store, { target: remaining, extraIds: attemptedFreshIds }).filter(reuseEligible).filter((a) => !evalGuard?.contains?.(a))) {
       rows.push(rowForArticle(a));
@@ -584,6 +636,17 @@ export function collectRowsFromArticles(
       sourceCapRemoved: capped.removed.length,
       attemptedFreshExcluded,
       attemptedFreshIds: attemptedFreshIds.size,
+      ...(strictFreshOnly
+        ? {
+            strictFresh: {
+              candidateFreshArticles: strictCandidateFreshArticles,
+              attemptedExcluded: strictAttemptedExcluded,
+              ...strictDedupe.metrics,
+              finalFreshArticles: chosenFresh.length,
+              finalEstimatedTokens: chosenFresh.reduce((n, a) => n + estimateTokenCount(a.text), 0),
+            },
+          }
+        : {}),
       replayShareOfTotalTokens: (() => {
         const training = rows.filter((r) => r.corpusRole !== "validation");
         const total = training.reduce((n, r) => n + estimateTokenCount(r.text), 0);
@@ -711,6 +774,7 @@ export function collectRawTextRowsFromArticles(
     maxPublisherTokenShare = config.trainMaxPublisherTokenShare,
     mergeSourceRawText = config.trainMergeSourceRawText,
     historicalArticleIds = null,
+    strictFreshOnly = false,
   } = {},
 ) {
   const historicallyExposed = historicalArticleIds instanceof Set
@@ -721,17 +785,21 @@ export function collectRawTextRowsFromArticles(
     ? store.listContributions()
     : (Array.isArray(store.contributions) ? store.contributions : []);
   for (const record of contributionRows) for (const id of record?.freshArticleIds ?? []) attemptedFreshIds.add(id);
-  const freshPool = drainArticlePool(store, {
+  const rawFreshPool = drainArticlePool(store, {
     consumed: false,
     target: limit,
     requireTrainable: true,
     preferUnexposed: historicallyExposed.size > 0 ? historicallyExposed : null,
   }).filter((a) => !attemptedFreshIds.has(a.articleId));
+  const rawStrictDedupe = strictFreshOnly
+    ? strictDedupeFreshArticles(rawFreshPool)
+    : { selected: rawFreshPool, metrics: { duplicateArticleIds: 0, duplicateContentHashes: 0, duplicateCanonicalUrls: 0 } };
+  const freshPool = rawStrictDedupe.selected.slice(0, limit);
   let retainedPool = [];
   let replayPool = [];
   let validationPool = [];
 
-  if (includeConsumed) {
+  if (includeConsumed && !strictFreshOnly) {
     const remaining = Math.max(0, limit - freshPool.length);
     retainedPool = drainReplayPool(store, { target: remaining, extraIds: attemptedFreshIds }).filter(reuseEligible);
     if (!deferValidationPartition && validationBlocks > 0 && retainedPool.length) {
@@ -745,7 +813,7 @@ export function collectRawTextRowsFromArticles(
       retainedPool = retainedPool.filter((article) => !ids.has(article.articleId));
     }
   } else {
-    const pct = Math.max(0, Math.min(99, Number(replayPercent) || 0));
+    const pct = strictFreshOnly ? 0 : Math.max(0, Math.min(99, Number(replayPercent) || 0));
     if (pct > 0 || validationBlocks > 0) {
       const poolLimit = Math.max(512, limit * 4);
       const freshChars = freshPool.reduce((n, a) => n + String(a.rawText ?? a.text ?? "").length, 0);
@@ -807,6 +875,17 @@ export function collectRawTextRowsFromArticles(
   const replayArticleIds = [];
   const validationArticleIds = [];
   const stats = {
+    ...(strictFreshOnly
+      ? {
+          strictFresh: {
+            candidateFreshArticles: rawFreshPool.length,
+            attemptedExcluded: 0,
+            ...rawStrictDedupe.metrics,
+            finalFreshArticles: freshPool.length,
+            finalEstimatedTokens: freshPool.reduce((n, a) => n + estimateTokenCount(a.rawText ?? a.text), 0),
+          },
+        }
+      : {}),
     collected: 0,
     fresh: 0,
     retained: 0,
@@ -1011,6 +1090,8 @@ export async function buildSnapshot({
   corpusPolicy = "fresh-delta",
   corpusStats = null,
   selectionVersion = "training-selection-v2",
+  strictFreshOnly = false,
+  selectionMetrics = null,
 }) {
   await mkdir(dir, { recursive: true });
 
@@ -1137,6 +1218,10 @@ export async function buildSnapshot({
     builderVersion: "snapshot-article-v2",
     selectionVersion,
     selectionHash,
+    strictFreshOnly: Boolean(strictFreshOnly),
+    selectionMetrics: selectionMetrics ?? corpusStats?.strictFresh ?? null,
+    articleContentHashes: rows.map((r) => contentHash(r.text)),
+    articleCanonicalUrls: rows.map((r) => r.canonicalSourceUrl ?? null),
   });
   return { manifest, file, rows, excluded, datasetVersion, hash: digest };
 }

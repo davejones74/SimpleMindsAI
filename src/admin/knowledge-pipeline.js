@@ -60,6 +60,7 @@ export async function buildKnowledgePipeline({
   tokenizerPath = null,
   measure = measureDocuments,
   snapshotsDir = null,
+  strictFreshOnly = false,
 } = {}) {
   if (!store?.getStats) throw new Error("buildKnowledgePipeline requires the article store");
   const stats = store.getStats();
@@ -88,12 +89,13 @@ export async function buildKnowledgePipeline({
     : null;
   const collected = collectRowsFromArticles(store, {
     limit: config.snapshotLimit,
-    replayPercent: config.trainReplayPercent,
+    replayPercent: strictFreshOnly ? 0 : config.trainReplayPercent,
     validationBlocks: 0,
     corpusMode: config.trainCorpusMode,
     deferValidationPartition: true,
     historicalArticleIds: priorExposed,
     evalGuard,
+    strictFreshOnly,
   });
 
   let rows = collected.rows;
@@ -211,7 +213,7 @@ export async function buildKnowledgePipeline({
     const article = typeof store.getArticle === "function" ? store.getArticle(id) : null;
     return Boolean(article?.consumedAt);
   });
-  const useSnapshot = Boolean(snapshotSelection) && !snapshotIsHistorical;
+  const useSnapshot = Boolean(snapshotSelection) && !snapshotIsHistorical && !strictFreshOnly;
   if (useSnapshot) {
     freshArticleIds = snapshotSelection.freshArticleIds;
     freshTokens = snapshotSelection.freshTokens;
@@ -261,6 +263,7 @@ export async function buildKnowledgePipeline({
     publisherCapArticleIds: (capped.removed ?? []).filter((item) => item.reason === "publisher-cap").map((item) => item.articleId),
     sourceUnitCapArticleIds: (capped.removed ?? []).filter((item) => item.reason === "source-unit-cap").map((item) => item.articleId),
     validationBankArticles: bankRemovedArticles,
+    strictFresh: collected.stats?.strictFresh ?? null,
     collectedFreshBeforeCaps: collected.freshArticleIds.length,
     collectedReplayBeforeCaps: collected.replayArticleIds.length,
   };
@@ -357,6 +360,8 @@ export async function buildKnowledgePipeline({
       replayEffectivePercent: Number(config.trainReplayPercent ?? 0),
       replayShareOfTotalTokens: (freshTokens + replayTokens) > 0 ? replayTokens / (freshTokens + replayTokens) : 0,
       selectionSource: useSnapshot ? "pending-snapshot" : "selector",
+      strictFreshOnly: Boolean(strictFreshOnly),
+      strictFresh: collected.stats?.strictFresh ?? null,
       selectionAt: useSnapshot ? snapshotSelection.at : null,
       lastSnapshot: snapshotSelection ? {
         at: snapshotSelection.at,

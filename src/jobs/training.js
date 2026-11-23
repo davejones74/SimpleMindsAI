@@ -51,6 +51,7 @@ export async function runTrainingOnce(ctx) {
     options: {
       parentVersion: ctx.parentVersion ?? null,
       carryOptimizerFromParent: ctx.carryOptimizerFromParent === true,
+      strictFreshOnly: ctx.strictFreshOnly === true,
       snapshotLimit: ctx.snapshotLimit,
       evalDatasetId: ctx.evalDatasetId,
       paths: ctx.paths,

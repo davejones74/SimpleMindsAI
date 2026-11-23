@@ -251,13 +251,14 @@ export class JobSupervisor {
     });
   }
 
-  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, minEligible } = {}) {
+  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, strictFreshOnly = false, minEligible } = {}) {
     const m = mode === "continuous" ? "continuous" : "one-shot";
     return this.#start("training", {
       mode: m,
       params: {
         parentVersion: parentVersion ?? null,
         carryOptimizerFromParent: carryOptimizerFromParent === true,
+        strictFreshOnly: strictFreshOnly === true,
         minEligible: Number.isFinite(minEligible) ? minEligible : config.jobs.training.minEligible,
       },
     });
@@ -965,6 +966,7 @@ export class JobSupervisor {
           }),
           parentVersion: params.parentVersion,
           carryOptimizerFromParent: params.carryOptimizerFromParent === true,
+          strictFreshOnly: params.strictFreshOnly === true,
           minEligible,
           logger: this.#jobLogger(jobId),
         });

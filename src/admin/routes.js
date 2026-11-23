@@ -184,7 +184,8 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
   router.get("/knowledge-pipeline", asyncRoute(async (req, res) => {
     const w = req.workspace;
     const refresh = req.query?.refresh === "1";
-    const key = `${w.id}:${w.services.store.getStats().totalArticles}:${w.services.store.getStats().trainable}`;
+    const strictFreshOnly = req.query?.strictFreshOnly === "1";
+    const key = `${w.id}:${w.services.store.getStats().totalArticles}:${w.services.store.getStats().trainable}:strict=${strictFreshOnly}`;
     if (!refresh && pipelineCache.key === key && Date.now() - pipelineCache.at < 15_000) {
       return ok(res, { ...pipelineCache.value, cached: true });
     }
@@ -196,6 +197,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       config,
       pythonStorePath: w.pythonStorePath ?? pythonStorePath,
       snapshotsDir: w.paths?.snapshots ?? config.paths.snapshots,
+      strictFreshOnly,
     });
     pipelineCache = { at: Date.now(), key, value };
     ok(res, value);
@@ -868,6 +870,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       mode: req.body?.mode,
       parentVersion: req.body?.parentVersion ?? null,
       carryOptimizerFromParent: req.body?.carryOptimizerFromParent === true,
+      strictFreshOnly: req.body?.strictFreshOnly === true,
       minEligible: req.body?.minEligible,
     });
     ok(res, { job });

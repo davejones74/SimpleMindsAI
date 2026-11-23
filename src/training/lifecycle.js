@@ -3,7 +3,8 @@ import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { config } from "../config.js";
 import { createHash } from "node:crypto";
-import { collectRowsFromArticles, buildSnapshot, trimReplayToFreshTarget } from "../dataset/snapshot.js";
+import { contentHash } from "../domain/article.js";
+import { collectRowsFromArticles, buildSnapshot, trimReplayToFreshTarget, estimateTokenCount } from "../dataset/snapshot.js";
 import { applyDiversityCaps } from "../dataset/diversity.js";
 import { loadActiveValidationBank, assertValidationBankDisjoint } from "../dataset/validation-bank.js";
 import { buildPartition, InsufficientValidationError } from "../dataset/partition.js";
@@ -90,6 +91,61 @@ function noEligibleMaterial() {
   return err;
 }
 
+function assertStrictSnapshotSelection({ snapshot, freshArticleIds, validationArticleIds }) {
+  const expectedIds = new Set([...(freshArticleIds ?? []), ...(validationArticleIds ?? [])]);
+  const actualIds = snapshot.manifest.articleIds ?? [];
+  if ((snapshot.manifest.replayArticleIds ?? []).length !== 0) {
+    const err = new Error("strict fresh-only snapshot contains replay rows");
+    err.code = "SNAPSHOT_SELECTION_MISMATCH";
+    throw err;
+  }
+  if (actualIds.length !== expectedIds.size || actualIds.some((id) => !expectedIds.has(id))) {
+    const err = new Error(
+      `strict snapshot membership mismatch: selector ${expectedIds.size} row(s), snapshot ${actualIds.length} row(s)`,
+    );
+    err.code = "SNAPSHOT_SELECTION_MISMATCH";
+    throw err;
+  }
+  const ids = new Set();
+  const hashes = new Set();
+  const urls = new Set();
+  for (const row of snapshot.rows) {
+    if (ids.has(row.articleId)) {
+      const err = new Error(`strict snapshot duplicate article ID: ${row.articleId}`);
+      err.code = "SNAPSHOT_SELECTION_DUPLICATE";
+      throw err;
+    }
+    ids.add(row.articleId);
+    const hash = contentHash(row.text);
+    if (hashes.has(hash)) {
+      const err = new Error(`strict snapshot duplicate content hash: ${hash}`);
+      err.code = "SNAPSHOT_SELECTION_DUPLICATE";
+      throw err;
+    }
+    hashes.add(hash);
+    if (row.canonicalSourceUrl) {
+      if (urls.has(row.canonicalSourceUrl)) {
+        const err = new Error(`strict snapshot duplicate canonical URL: ${row.canonicalSourceUrl}`);
+        err.code = "SNAPSHOT_SELECTION_DUPLICATE";
+        throw err;
+      }
+      urls.add(row.canonicalSourceUrl);
+    }
+  }
+  const manifestFresh = new Set(snapshot.manifest.freshArticleIds ?? []);
+  if (manifestFresh.size !== new Set(freshArticleIds ?? []).size ||
+      [...manifestFresh].some((id) => !new Set(freshArticleIds ?? []).has(id))) {
+    const err = new Error("strict snapshot fresh-membership does not match the filtered selector");
+    err.code = "SNAPSHOT_SELECTION_MISMATCH";
+    throw err;
+  }
+  if ((snapshot.manifest.articleContentHashes ?? []).length !== snapshot.rows.length) {
+    const err = new Error("strict snapshot manifest is missing content-hash membership");
+    err.code = "SNAPSHOT_SELECTION_MISMATCH";
+    throw err;
+  }
+}
+
 /** Update the run manifest with current state. */
 async function updateManifest(manifestPath, manifest, fields) {
   const updated = { ...manifest, ...fields };
@@ -134,6 +190,7 @@ export async function executeFullRun({
   const pythonMode = t.kind === "python";
   const requestedParent = options.parentVersion ?? null;
   const carryOptimizerFromParent = options.carryOptimizerFromParent === true;
+  const strictFreshOnly = options.strictFreshOnly === true;
   if (carryOptimizerFromParent && !pythonMode) {
     const err = new Error("optimizer carry requires the Python trainer");
     err.code = "OPTIMIZER_CARRY_UNSUPPORTED";
@@ -364,13 +421,14 @@ export async function executeFullRun({
       : null;
     const collected = collectRowsFromArticles(store, {
       limit,
-      replayPercent: config.trainReplayPercent,
+      replayPercent: strictFreshOnly ? 0 : config.trainReplayPercent,
       validationBlocks: config.trainValBlocks,
       validationSeqLen: config.trainSeqLen,
       corpusMode: config.trainCorpusMode,
       deferValidationPartition: pythonMode && validationPolicy === "document-source-disjoint",
       historicalArticleIds: priorExposed,
       evalGuard,
+      strictFreshOnly,
     });
     let { rows } = collected;
     let { freshArticleIds, replayArticleIds, validationArticleIds } = collected;
@@ -515,6 +573,8 @@ export async function executeFullRun({
       corpusMode: config.trainCorpusMode,
       corpusStats,
       corpusPolicy,
+      strictFreshOnly,
+      selectionMetrics: corpusStats?.strictFresh ?? null,
     });
 
     // The evaluation leak guard can still empty a non-empty collection (every
@@ -609,6 +669,8 @@ export async function executeFullRun({
             corpusMode: config.trainCorpusMode,
             corpusStats: newStats,
             corpusPolicy,
+            strictFreshOnly,
+            selectionMetrics: newStats?.strictFresh ?? null,
           });
           corpusStats = newStats;
           logger?.warn?.(
@@ -640,6 +702,8 @@ export async function executeFullRun({
             corpusMode: config.trainCorpusMode,
             corpusStats: newStats,
             corpusPolicy,
+            strictFreshOnly,
+            selectionMetrics: newStats?.strictFresh ?? null,
           });
           corpusStats = newStats;
           logger?.warn?.(
@@ -714,6 +778,8 @@ export async function executeFullRun({
           corpusMode: config.trainCorpusMode,
           corpusStats,
           corpusPolicy,
+          strictFreshOnly,
+          selectionMetrics: corpusStats?.strictFresh ?? null,
         });
         logger?.warn?.(
           `[lifecycle] tokenizer diversity caps removed ${capped.removed.length} row(s): ` +
@@ -827,6 +893,8 @@ export async function executeFullRun({
             corpusMode: config.trainCorpusMode,
             corpusStats,
             corpusPolicy,
+            strictFreshOnly,
+            selectionMetrics: corpusStats?.strictFresh ?? null,
           });
         }
         const actualBlocks = Number(measured?.blocksIfConcatenated) || 0;
@@ -842,6 +910,29 @@ export async function executeFullRun({
           throw err;
         }
       }
+    }
+
+    if (strictFreshOnly) {
+      assertStrictSnapshotSelection({ snapshot, freshArticleIds, validationArticleIds });
+      const finalFreshRows = rows.filter((row) => row.corpusRole !== "validation" && row.corpusRole !== "replay");
+      corpusStats = {
+        ...corpusStats,
+        strictFresh: {
+          ...(corpusStats.strictFresh ?? {}),
+          finalFreshArticles: freshArticleIds.length,
+          finalEstimatedTokens: finalFreshRows.reduce((n, row) => n + estimateTokenCount(row.text), 0),
+        },
+        strictSnapshot: {
+          datasetId: snapshot.manifest.datasetId,
+          datasetVersion: snapshot.manifest.datasetVersion,
+          datasetFile: snapshot.manifest.file,
+          articleIds: snapshot.manifest.articleIds ?? [],
+          contentHashes: snapshot.manifest.articleContentHashes ?? [],
+          canonicalUrls: snapshot.manifest.articleCanonicalUrls ?? [],
+          freshArticleIds: snapshot.manifest.freshArticleIds ?? [],
+          replayArticleIds: snapshot.manifest.replayArticleIds ?? [],
+        },
+      };
     }
 
     // ---- validated curriculum plan ----
@@ -1069,6 +1160,18 @@ export async function executeFullRun({
         }
       }
     }
+    if (strictFreshOnly && corpusPreflight) {
+      corpusStats = {
+        ...corpusStats,
+        strictSnapshot: {
+          ...(corpusStats.strictSnapshot ?? {}),
+          measuredFreshTokens: Number(corpusPreflight.freshTokensSeen ?? 0),
+          measuredTrainTokens: Number(corpusPreflight.trainTokensSeen ?? 0),
+          measuredTrainBlocks: Number(corpusPreflight.trainBlockCount ?? 0),
+        },
+      };
+    }
+
     // The trainer preflight is the authoritative final measurement: it packs
     // the exact snapshot the trainer will consume. Fail closed if composition
     // is still outside the configured target plus tolerance.
@@ -1144,6 +1247,8 @@ export async function executeFullRun({
           corpusMode: config.trainCorpusMode,
           corpusStats: newStats,
           corpusPolicy,
+          strictFreshOnly,
+          selectionMetrics: newStats?.strictFresh ?? null,
         });
         corpusStats = newStats;
         const retryInfo = await t.preflight({
@@ -2088,6 +2193,9 @@ export async function executeFullRun({
           }
         : null,
       corpusPolicy,
+      strictFreshOnly,
+      strictSelection: corpusStats?.strictFresh ?? null,
+      strictSnapshot: corpusStats?.strictSnapshot ?? null,
       corpusAccounting: pythonMode
         ? {
             freshDocumentCount: trainingResult.freshDocumentCount ?? corpusPreflight?.freshDocumentCount ?? null,
