@@ -87,6 +87,10 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
         optimizerPath: `/tmp/_runs/${version}.train-state.pt`,
         optimizerSha256: `sha-${version}`,
         optimizerSteps: 29,
+        localStepsCompleted: 29,
+        adamwStepCounter: 2471,
+        adamwStepCounterConsistent: true,
+        adamwStepCounterValues: [2471],
         stateTensors: 74,
         rngStatePresent: true,
         availableFields: ["optimizer", "rngState"],
@@ -132,9 +136,14 @@ function fakePythonTrainer({ stableVersion = "v100", startingWorking = null, los
         rngStateSourceVersion: configuration.carryRngState ? configuration.parentVersion : null,
         rngStateSourceSha256: configuration.carryRngState ? `sha-${configuration.parentVersion}` : null,
         localStepsCompleted: 4,
+        adamwStepCounterBefore: 2471,
+        adamwStepCounterAfter: 2871,
         adamwStepCounter: 2471,
         adamwStepCounterConsistent: true,
         adamwStepCounterValues: [2471],
+        adamwStepCounterValuesAfter: [2871],
+        optimizerStateSha256Before: "state-before-v939",
+        optimizerStateSha256After: "state-after-v1053",
         finalTrainLoss: 1.0,
         finalValidationLoss: 1.0,
         initialTrainLoss: 1.2,
@@ -329,8 +338,12 @@ test("explicit stable parent carries optimizer state from that same parent, not 
     assert.equal(out.run.optimizerCarry.rngStateUnconfirmed, false);
     assert.equal(out.run.optimizerCarry.rngStateSourceVersion, "v939");
     assert.equal(out.run.optimizerCarry.localStepsCompleted, 4);
-    assert.equal(out.run.optimizerCarry.adamwStepCounter, 2471);
-    assert.equal(out.run.optimizerStepSemantics.adamwStepCounter, 2471);
+    assert.equal(out.run.optimizerCarry.adamwStepCounterBefore, 2471);
+    assert.equal(out.run.optimizerCarry.adamwStepCounterAfter, 2871);
+    assert.equal(out.run.optimizerCarry.adamwStepCounter, 2871);
+    assert.deepEqual(out.run.optimizerCarry.adamwStepCounterValues, [2871]);
+    assert.equal(out.run.optimizerCarry.optimizerStateSha256After, "state-after-v1053");
+    assert.equal(out.run.optimizerStepSemantics.adamwStepCounter, 2871);
     assert.deepEqual(fake.calls.optimizerChecks, [{ version: "v939", requireRngState: true }], "only the selected stable parent is inspected with RNG validation");
     assert.equal(fake.calls.resolveWorking, 0, "explicit parent must not consult the working pointer");
     assert.equal(fake.calls.working.length, 0, "no pointer movement");

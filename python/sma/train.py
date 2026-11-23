@@ -24,6 +24,7 @@ diverges.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import random
 import re
@@ -136,6 +137,10 @@ class TrainingStepsBelowMinimum(RuntimeError):
 
 class RNGStateError(ValueError):
     """The supplied RNG continuation state could not be restored."""
+
+
+class OptimizerStateError(ValueError):
+    """The post-training optimizer state could not be validated."""
 
 
 @dataclass
@@ -330,6 +335,32 @@ def optimizer_step_summary(optimizer_state: Dict[str, Any]) -> Dict[str, Any]:
         "adamwStepCounterValues": [int(v) if v.is_integer() else v for v in unique],
         "adamwStepCounterEntries": len(values),
     }
+
+
+def optimizer_state_digest(optimizer_state: Dict[str, Any]) -> str:
+    """Canonical digest of the AdamW state used for post-training provenance."""
+    digest = hashlib.sha256()
+    optimizer_state = optimizer_state or {}
+    state = optimizer_state.get("state") or {}
+    for raw_index in sorted(state, key=lambda value: int(value)):
+        index = int(raw_index)
+        entry = state[raw_index]
+        digest.update(str(index).encode("utf-8"))
+        for field in ("step", "exp_avg", "exp_avg_sq"):
+            value = entry.get(field)
+            if hasattr(value, "detach"):
+                tensor = value.detach().cpu().contiguous()
+                digest.update(field.encode("utf-8"))
+                digest.update(str(tuple(tensor.shape)).encode("utf-8"))
+                digest.update(tensor.numpy().tobytes())
+            else:
+                digest.update(field.encode("utf-8"))
+                digest.update(str(value).encode("utf-8"))
+    for group in optimizer_state.get("param_groups") or []:
+        digest.update(str(group.get("params")).encode("utf-8"))
+        digest.update(str(group.get("lr")).encode("utf-8"))
+        digest.update(str(group.get("weight_decay")).encode("utf-8"))
+    return digest.hexdigest()
 
 
 def learning_rate_at(step: int, cfg: TrainConfig) -> float:

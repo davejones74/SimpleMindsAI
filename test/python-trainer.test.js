@@ -372,6 +372,34 @@ test("python-mode lifecycle: a worse candidate is rejected and the pointer stays
   await registry.close();
 });
 
+test("python-mode lifecycle evaluates fresh observation sets before an inconclusive candidate is disposed", async () => {
+  const registry = await RegistryStore.open(tmp());
+  const store = await seededStore();
+  const options = {
+    paths: { snapshots: tmp(), models: tmp(), plans: tmp(), evaluation: tmp() },
+    freshEvalDatasetIds: ["eval-fresh-001", "eval-fresh-002"],
+  };
+  const seen = [];
+  const deps = pythonRunDeps({
+    store,
+    lossFor: (v) => ({ version: v, loss: v === "v001" ? 2.0 : 2.0, datasetHash: "EVALSET", ok: true }),
+    onActivate: () => { throw new Error("inconclusive candidate must not activate"); },
+  });
+  deps.evaluateLoss = async ({ version, evalSetFile }) => {
+    seen.push(path.basename(evalSetFile));
+    return withPaired({ version, loss: version === "v001" ? 2.0 : 2.0, datasetHash: "EVALSET", ok: true });
+  };
+  const out = await executeFullRun({ registry, options, deps });
+  assert.equal(out.decision.decision, "inconclusive");
+  assert.ok(seen.includes("eval-fresh-001.jsonl"));
+  assert.ok(seen.includes("eval-fresh-002.jsonl"));
+  const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, "run-1-manifest.json"), "utf8"));
+  assert.equal(manifest.freshEvaluations.length, 2);
+  assert.equal(manifest.freshEvaluations.every((entry) => entry.status === "complete"), true);
+  await store.close();
+  await registry.close();
+});
+
 test("python-mode lifecycle: stale aggregate-only baseline cache is rejected and refreshed", async () => {
   const options = { paths: { snapshots: tmp(), models: tmp(), plans: tmp(), evaluation: tmp() } };
   const lossFor = (v) => ({ version: v, loss: 1.4, datasetHash: "EVALSET", ok: true });

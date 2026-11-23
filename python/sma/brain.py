@@ -916,6 +916,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             f"({len(blob['optimizer']['state'])} optimizer tensors)"
         )
 
+    parent_optimizer_summary = train_mod.optimizer_step_summary(carry_optimizer_state) if carry_optimizer_state is not None else None
+    parent_optimizer_sha = train_mod.optimizer_state_digest(carry_optimizer_state) if carry_optimizer_state is not None else None
     try:
         result, train_state, optimizer = train_mod.train(
             model=model,
@@ -1010,6 +1012,14 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
 
     if rng_state_requested and carry_rng_state is not None:
         rng_state_restored = True
+
+    post_optimizer_state = optimizer.state_dict()
+    post_optimizer_summary = train_mod.optimizer_step_summary(post_optimizer_state)
+    if not post_optimizer_summary["adamwStepCounterConsistent"]:
+        raise train_mod.OptimizerStateError(
+            f"post-training AdamW counters are inconsistent: {post_optimizer_summary['adamwStepCounterValues']}"
+        )
+    post_optimizer_sha = train_mod.optimizer_state_digest(post_optimizer_state)
 
     corpus_files = [
         {"path": str(Path(p)), "sha256": _sha256_file(Path(p))}
@@ -1188,7 +1198,13 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "rngStateSourceVersion": parent if rng_state_requested else None,
         "rngStateSourceSha256": rng_state_source_sha,
         "localStepsCompleted": train_state.get("stepsCompleted"),
-        **train_mod.optimizer_step_summary(optimizer.state_dict()),
+        **post_optimizer_summary,
+        "adamwStepCounterBefore": parent_optimizer_summary["adamwStepCounter"] if parent_optimizer_summary else None,
+        "adamwStepCounterValuesBefore": parent_optimizer_summary["adamwStepCounterValues"] if parent_optimizer_summary else [],
+        "adamwStepCounterAfter": post_optimizer_summary["adamwStepCounter"],
+        "adamwStepCounterValuesAfter": post_optimizer_summary["adamwStepCounterValues"],
+        "optimizerStateSha256Before": parent_optimizer_sha,
+        "optimizerStateSha256After": post_optimizer_sha,
         "device": device,
         "checkpointDtype": str(next(model.parameters()).dtype).replace("torch.", ""),
         "wallSeconds": result.wallSeconds,

@@ -300,6 +300,8 @@ export async function executeFullRun({
   let missionCandidateResult = null;
   let missionFreshBaselineResult = null;
   let missionFreshCandidateResult = null;
+  const freshEvalResults = [];
+  const freshEvalSetHashes = {};
   let missionShadow = null;
   let decision = null;
   let manifest = null;
@@ -362,6 +364,25 @@ export async function executeFullRun({
       if (!broadEvalSet.items?.length) {
         logger?.warn?.(`[lifecycle] broad evaluation set '${config.broadEvalDatasetId}' is empty; broad gate disabled`);
         broadEvalSet = null;
+      }
+    }
+    if (pythonMode) {
+      for (const datasetId of options.freshEvalDatasetIds ?? []) {
+        try {
+          const set = await loadEvaluationSet({
+            datasetId,
+            dir: options.paths?.evaluation,
+            seed: null,
+          });
+          if (set.items?.length) {
+            freshEvalResults.push({ datasetId, set, baseline: null, candidate: null, status: "pending" });
+            freshEvalSetHashes[datasetId] = computeFileHash(set.file);
+          } else {
+            logger?.warn?.(`[lifecycle] fresh evaluation set '${datasetId}' is empty; skipping`);
+          }
+        } catch (err) {
+          logger?.warn?.(`[lifecycle] fresh evaluation set '${datasetId}' unavailable: ${err.message}`);
+        }
       }
     }
     if (config.missionEval?.enabled) {
@@ -1053,9 +1074,13 @@ export async function executeFullRun({
           rngStateSourceVersion: trainingBaseline?.version ?? null,
           rngStateSourceSha256: optimizerCarryProvenance?.rngStateSourceSha256 ?? null,
           localStepsCompleted: optimizerCarryProvenance?.localStepsCompleted ?? optimizerCarryProvenance?.optimizerSteps ?? null,
+          adamwStepCounterBefore: optimizerCarryProvenance?.adamwStepCounter ?? null,
+          adamwStepCounterAfter: null,
           adamwStepCounter: optimizerCarryProvenance?.adamwStepCounter ?? null,
           adamwStepCounterConsistent: optimizerCarryProvenance?.adamwStepCounterConsistent ?? null,
           adamwStepCounterValues: optimizerCarryProvenance?.adamwStepCounterValues ?? null,
+          optimizerStateSha256Before: null,
+          optimizerStateSha256After: null,
           carriedFields: optimizerCarryProvenance?.availableFields ?? ["optimizer"],
           notCarriedFields: optimizerCarryProvenance?.notCarriedFields ?? [],
         }
@@ -1406,6 +1431,16 @@ export async function executeFullRun({
         : null,
       snapshotArticleIds: snapshot.rows.map((r) => r.articleId),
       freshArticleIds: snapshot.manifest.freshArticleIds ?? [],
+      strictFreshOnly,
+      strictSelection: corpusStats?.strictFresh ?? null,
+      strictSnapshot: corpusStats?.strictSnapshot ?? null,
+      corpusPolicy,
+      replaySelection: {
+        requestedPercent: config.trainReplayRequestedPercent,
+        effectivePercent: config.trainReplayPercent,
+        selectedRows: corpusStats?.replay ?? 0,
+        actualShare: corpusStats?.estimatedReplayShare ?? 0,
+      },
       evaluationSetHash: computeFileHash(evalSet.file),
       // Written as soon as the candidate version exists; the durable link that
       // lets a restarted process re-drive a promotion whose in-process
@@ -1571,14 +1606,23 @@ export async function executeFullRun({
         ...optimizerCarryRecord,
         ...actualRng,
         localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
-        adamwStepCounter: trainingResult.adamwStepCounter ?? null,
+        adamwStepCounterBefore: trainingResult.adamwStepCounterBefore ?? optimizerCarryRecord.adamwStepCounterBefore ?? null,
+        adamwStepCounterAfter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
+        adamwStepCounter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
         adamwStepCounterConsistent: trainingResult.adamwStepCounterConsistent ?? null,
+        adamwStepCounterValues: trainingResult.adamwStepCounterValuesAfter ?? trainingResult.adamwStepCounterValues ?? null,
+        optimizerStateSha256Before: trainingResult.optimizerStateSha256Before ?? optimizerCarryRecord.optimizerStateSha256Before ?? null,
+        optimizerStateSha256After: trainingResult.optimizerStateSha256After ?? null,
       };
       optimizerStepSemantics = {
         localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
+        adamwStepCounterBefore: optimizerCarryRecord.adamwStepCounterBefore,
+        adamwStepCounterAfter: optimizerCarryRecord.adamwStepCounterAfter,
         adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
         adamwStepCounterConsistent: optimizerCarryRecord.adamwStepCounterConsistent,
         adamwStepCounterValues: optimizerCarryRecord.adamwStepCounterValues,
+        optimizerStateSha256Before: optimizerCarryRecord.optimizerStateSha256Before,
+        optimizerStateSha256After: optimizerCarryRecord.optimizerStateSha256After,
         semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
       };
       manifest = await updateManifest(manifestPath, manifest, {
@@ -1667,7 +1711,7 @@ export async function executeFullRun({
     // stable model if it improves BOTH the historical eval-002 ladder and the
     // broad, current-corpus set. The broad set prevents a narrow one-page batch
     // from looking good while forgetting the rest of the corpus.
-    if (pythonMode && broadEvalSet && decision.decision === "promoted") {
+    if (pythonMode && broadEvalSet) {
       broadBaselineResult = await evaluateLoss({
         version: stableBaseline.version,
         evalSetFile: broadEvalSet.file,
@@ -1705,21 +1749,23 @@ export async function executeFullRun({
         decision: broadDecision,
         trainingResult,
       });
-      const primaryDecision = decision;
-      decision = broadDecision.decision === "accepted"
-        ? {
-            ...primaryDecision,
-            reason: `primary improved and broad is non-inferior: ${primaryDecision.reason}; ${broadDecision.reason}`,
-            primaryDecision,
-            broadDecision,
-          }
-        : {
-            ...broadDecision,
-            decision: broadDecision.decision === "not_evaluated" ? "not_evaluated" : "rejected",
-            reason: `broad evaluation blocked promotion: ${broadDecision.reason}; primary: ${primaryDecision.reason}`,
-            primaryDecision,
-            broadDecision,
-          };
+      if (decision.decision === "promoted") {
+        const primaryDecision = decision;
+        decision = broadDecision.decision === "accepted"
+          ? {
+              ...primaryDecision,
+              reason: `primary improved and broad is non-inferior: ${primaryDecision.reason}; ${broadDecision.reason}`,
+              primaryDecision,
+              broadDecision,
+            }
+          : {
+              ...broadDecision,
+              decision: broadDecision.decision === "not_evaluated" ? "not_evaluated" : "rejected",
+              reason: `broad evaluation blocked promotion: ${broadDecision.reason}; primary: ${primaryDecision.reason}`,
+              primaryDecision,
+              broadDecision,
+            };
+      }
     }
     // ---- mission evaluation shadow measurement ----
     // These metrics are recorded for calibration. They do NOT alter the stable
@@ -1817,6 +1863,66 @@ export async function executeFullRun({
         };
       }
     }
+    // Complete the observation evaluation matrix before any candidate cleanup.
+    // These fresh sets are evidence-only; the stable promotion gate remains the
+    // primary loss gate plus the existing broad non-inferiority check.
+    for (const item of freshEvalResults) {
+      try {
+        item.baseline = await evaluateLoss({
+          version: stableBaseline.version,
+          evalSetFile: item.set.file,
+          store: config.pythonStore ?? undefined,
+          bin: config.pythonBin ?? undefined,
+          device: config.studentDevice,
+        });
+        item.candidate = await evaluateLoss({
+          version: trainingResult.version,
+          evalSetFile: item.set.file,
+          staged: trainingResult.staged === true,
+          store: config.pythonStore ?? undefined,
+          bin: config.pythonBin ?? undefined,
+          device: config.studentDevice,
+        });
+        await recordPythonEvaluation(registry, {
+          runId,
+          kind: `baseline-${item.datasetId}`,
+          version: stableBaseline.version,
+          modelId: stableModel.modelId,
+          result: item.baseline,
+          evalSet: item.set,
+          identity: options.candidateIdentity ?? null,
+        });
+        await recordPythonEvaluation(registry, {
+          runId,
+          kind: `candidate-${item.datasetId}`,
+          version: trainingResult.version,
+          modelId: candidate.modelId,
+          result: item.candidate,
+          evalSet: item.set,
+          identity: options.candidateIdentity ?? null,
+          baselineResult: item.baseline,
+          trainingResult,
+        });
+        item.status = "complete";
+      } catch (err) {
+        item.status = "failed";
+        item.error = err.message;
+        manifest = await updateManifest(manifestPath, manifest, {
+          status: "evaluation-pending",
+          error: `evaluation incomplete for ${item.datasetId}: ${err.message}`,
+          freshEvaluations: freshEvalResults.map((entry) => ({
+            datasetId: entry.datasetId,
+            status: entry.status,
+            baselineLoss: entry.baseline?.loss ?? null,
+            candidateLoss: entry.candidate?.loss ?? null,
+            error: entry.error ?? null,
+          })),
+        });
+        err.code = err.code ?? "EVALUATION_INCOMPLETE";
+        throw err;
+      }
+    }
+
     let workingDecision = null;
     if (pythonMode && workingSupported) {
       if (decision.decision === "promoted") {
@@ -1862,6 +1968,55 @@ export async function executeFullRun({
       // Record the evaluation-set hash for provenance and the promotion gate.
       manifest = await updateManifest(manifestPath, manifest, {
         evaluationSetHash: computeFileHash(evalSet.file),
+        freshEvaluationSetHashes: freshEvalSetHashes,
+        freshEvaluations: freshEvalResults.map((item) => ({
+          datasetId: item.datasetId,
+          fileHash: freshEvalSetHashes[item.datasetId] ?? null,
+          status: item.status,
+          baselineLoss: item.baseline?.loss ?? null,
+          candidateLoss: item.candidate?.loss ?? null,
+          pointImprovement: item.baseline && item.candidate
+            ? item.baseline.loss - item.candidate.loss
+            : null,
+          error: item.error ?? null,
+        })),
+        strictFreshOnly,
+        strictSelection: corpusStats?.strictFresh ?? null,
+        strictSnapshot: corpusStats?.strictSnapshot ?? null,
+        corpusAccounting: pythonMode
+          ? {
+              freshDocumentCount: trainingResult.freshDocumentCount ?? corpusPreflight?.freshDocumentCount ?? null,
+              replayDocumentCount: trainingResult.replayDocumentCount ?? corpusPreflight?.replayDocumentCount ?? null,
+              trainTokensSeen: trainingResult.trainTokensSeen ?? corpusPreflight?.trainTokensSeen ?? null,
+              replayTokensSeen: trainingResult.replayTokensSeen ?? corpusPreflight?.replayTokensSeen ?? null,
+              validationTokensSeen: trainingResult.validationTokensSeen ?? corpusPreflight?.validationTokensSeen ?? null,
+              trainBlockCount: trainingResult.trainBlockCount ?? corpusPreflight?.trainBlockCount ?? null,
+              validationBlockCount:
+                trainingResult.validationBlockCount ?? corpusPreflight?.validationBlockCount ?? null,
+              replayShare:
+                trainingResult.replayTokensSeen != null && trainingResult.trainTokensSeen
+                  ? trainingResult.replayTokensSeen / trainingResult.trainTokensSeen
+                  : 0,
+              corpusSplitMode: trainingResult.corpusSplit?.mode ?? corpusPreflight?.corpusSplitMode ?? null,
+              validationShortfall:
+                trainingResult.corpusSplit?.shortfall ?? corpusPreflight?.validationShortfall ?? null,
+              corpusMode: config.trainCorpusMode,
+              corpusStats: corpusStats ?? null,
+            }
+          : null,
+        trainingBudget,
+        runLinkage: pythonMode
+          ? {
+              nodeRunId: runId,
+              pythonTrainingRunId: trainingResult.trainingRunId,
+              pythonVersion: trainingResult.version,
+              parentVersion: trainingResult.parentVersion,
+              datasetId: snapshot.manifest.datasetId,
+              datasetFile: snapshot.manifest.file,
+              datasetHash: trainingResult.datasetHash,
+              checkpointPath: trainingResult.checkpointPath,
+            }
+          : null,
         baselineLoss: baselineResult.loss,
         candidateLoss: candidateResult.loss,
         decision: decision.decision,
