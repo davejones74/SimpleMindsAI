@@ -1,6 +1,6 @@
 import path from "node:path";
 import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { config } from "../config.js";
 import { createHash } from "node:crypto";
 import { contentHash } from "../domain/article.js";
@@ -62,6 +62,16 @@ function computeFileHash(filePath) {
 }
 
 
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const digest = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => digest.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(digest.digest("hex")));
+  });
+}
 
 /** Persist the run manifest as JSON for crash recovery and audit. */
 async function persistManifest(manifestPath, manifest) {
@@ -1058,6 +1068,13 @@ export async function executeFullRun({
     const optimizerParentVersion = optimizerCarryMode === "none"
       ? null
       : (trainingBaseline?.version ?? null);
+    let workingOptimizerSource = null;
+    if (workingCarry && trainingBaseline?.version && config.pythonStore) {
+      const sourcePath = path.join(config.pythonStore, "_runs", `${trainingBaseline.version}.train-state.pt`);
+      if (existsSync(sourcePath)) {
+        workingOptimizerSource = { path: sourcePath, sha256: await sha256File(sourcePath) };
+      }
+    }
     optimizerCarryRecord = carryOptimizerFromParent
       ? {
           required: true,
@@ -1089,6 +1106,8 @@ export async function executeFullRun({
             required: false,
             mode: "working-parent",
             sourceVersion: trainingBaseline?.version ?? null,
+            sourcePath: workingOptimizerSource?.path ?? null,
+            sourceSha256: workingOptimizerSource?.sha256 ?? null,
             carriedFields: ["optimizer"],
           }
         : null;

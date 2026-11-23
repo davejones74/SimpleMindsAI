@@ -295,6 +295,10 @@ export class JobSupervisor {
     if (!validateTransition(job.status, JOB_STATUS.STOP_REQUESTED)) {
       throw new Error(`illegal status transition: ${job.status} -> ${JOB_STATUS.STOP_REQUESTED}`);
     }
+    // Set the cooperative flag BEFORE the asynchronous durable event write.
+    // Otherwise a worker that reaches the boundary can admit one more run
+    // while stop() is awaiting the event append.
+    if (control) control.shouldStop = true;
     await this.#event(jobId, { status: JOB_STATUS.STOP_REQUESTED, note: "stop requested" });
     if (!control) {
       // Nothing is executing it (should not happen while non-terminal).
@@ -304,7 +308,8 @@ export class JobSupervisor {
       await this.#event(jobId, { status: JOB_STATUS.STOPPED, note: "stopped before it began" });
       return this.getJob(jobId);
     }
-    control.shouldStop = true; // cooperative: loops stop starting new work
+    // shouldStop was set synchronously above, before the durable STOP_REQUESTED
+    // event; never admit another run in this window.
     const settled = await this.#waitFor(control.promise, config.jobs.stopGraceMs);
     if (!settled) {
       await this.#event(jobId, { status: JOB_STATUS.STOPPING, note: "grace elapsed; forcing process-tree termination" });
@@ -953,6 +958,7 @@ export class JobSupervisor {
         }
       }
       lastLockNote = null;
+      if (this.#shouldStop(jobId)) break;
       await this.#event(jobId, { status: JOB_STATUS.RUNNING, phase: "training" });
       // Each cycle publishes a NEW immutable version (vNNN) from the parent; the
       // Python side allocates the next number, so continuous runs never collide.

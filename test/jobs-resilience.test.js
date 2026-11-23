@@ -840,3 +840,41 @@ test("review job recovers from a transient REVIEW.lock and clears the waiting st
     config.jobs.pollIntervalMs = prevPoll;
   }
 });
+
+test("stop sets the cooperative flag before the durable stop event completes", async () => {
+  const store = await seededStore(1);
+  const registry = await RegistryStore.open(tmp());
+  const sup = new JobSupervisor({ store, registry, dir: tmp() });
+  await sup.init({ reconcile: false });
+  try {
+    const job = await sup.jobStore.createJob({ kind: "training", mode: "continuous" });
+    let releaseEvent;
+    const originalEvent = sup.jobStore.jobEvent.bind(sup.jobStore);
+    sup.jobStore.jobEvent = async (jobId, payload) => {
+      if (payload?.status === JOB_STATUS.STOP_REQUESTED) {
+        await new Promise((resolve) => { releaseEvent = resolve; });
+      }
+      return originalEvent(jobId, payload);
+    };
+    let resolveControl;
+    const control = {
+      controller: new AbortController(),
+      shouldStop: false,
+      shouldPause: false,
+      networkPaused: false,
+      shutdown: false,
+      promise: new Promise((resolve) => { resolveControl = resolve; }),
+    };
+    sup.controls.set(job.jobId, control);
+    const stopping = sup.stop(job.jobId);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(control.shouldStop, true, "stop intent must be visible before STOP_REQUESTED is persisted");
+    releaseEvent();
+    resolveControl();
+    await stopping;
+  } finally {
+    await sup.close();
+    await registry.close();
+    await store.close();
+  }
+});
