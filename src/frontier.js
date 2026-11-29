@@ -1,5 +1,7 @@
-import { appendFile, mkdir, writeFile, readFile, rename, unlink, copyFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { appendFile, mkdir, open, rename, unlink, copyFile } from "node:fs/promises";
 import path from "node:path";
+import readline from "node:readline";
 import { contentHashFor } from "./harness/fetcher.js";
 import { explainFocusText } from "./discovery/mission-profile.js";
 import { publisherIdentity } from "./dataset/source-identity.js";
@@ -7,6 +9,33 @@ import { publisherIdentity } from "./dataset/source-identity.js";
 const FRONTIER_DIR = "data/frontier";
 export const FRONTIER_FILE = "frontier.ndjson";
 const FRONTIER_DELTA_FILE = "frontier-delta.ndjson";
+
+async function* ndjsonLines(file) {
+  const rl = readline.createInterface({ input: createReadStream(file), crlfDelay: Infinity });
+  try {
+    for await (const line of rl) yield line;
+  } finally {
+    rl.close();
+  }
+}
+
+async function fsyncDirectory(dir) {
+  // fsync the directory entry so the rename survives a crash. Directory fsync
+  // is not portable (notably Windows), so unsupported platforms are explicitly
+  // reported as not synced rather than silently claimed durable.
+  if (process.platform === "win32") return false;
+  let handle = null;
+  try {
+    handle = await open(dir, "r");
+    await handle.sync();
+    return true;
+  } catch (err) {
+    if (["EINVAL", "EISDIR", "ENOTSUP", "EPERM", "EBADF"].includes(err.code)) return false;
+    throw err;
+  } finally {
+    try { await handle?.close(); } catch { /* already closed */ }
+  }
+}
 
 // Canonical URL: lowercase scheme+host, sort path segments, preserve query params as-is
 // (no removal, no reordering assumption). Deterministic form for deduplication.
@@ -95,16 +124,32 @@ export class Frontier {
     // scheduling state only: it is never persisted and never excludes a host.
     this.publisherClaims = new Map();
     this.lastClaimedPublisher = null;
+    // Serialise full snapshots so two callers can never race the same temp file.
+    // `#mutationSeq` changes on every durable mutation; a snapshot captured
+    // before a concurrent mutation must not delete the newer delta.
+    this.#persistChain = Promise.resolve();
+    this.#mutationSeq = 0;
+    this.lastPersistStats = null;
+  }
+
+  #persistChain;
+  #mutationSeq;
+
+  #markMutation() {
+    this.#mutationSeq += 1;
   }
 
   async init() {
     if (this.initialized) return;
     await mkdir(this.dir, { recursive: true });
     const file = path.join(this.dir, FRONTIER_FILE);
+    // A temp file is only meaningful while a persist is in progress. If the
+    // process died before the atomic rename, the old base file is authoritative
+    // and the abandoned temp must not be mistaken for it.
+    try { await unlink(file + ".tmp"); } catch { /* none */ }
     try {
-      const raw = await readFile(file, "utf8");
-      const lines = raw.split("\n").filter((l) => l.trim());
-      for (const line of lines) {
+      for await (const line of ndjsonLines(file)) {
+        if (!line.trim()) continue;
         try {
           const record = JSON.parse(line);
           // Rehydrate; validate essential fields
@@ -125,10 +170,9 @@ export class Frontier {
       // no frontier file yet — first run
     }
     // Hot-path mutations are appended here so a claim/visit does not rewrite
-    // the entire 400MB frontier. Replay them after the base file on startup.
+    // the entire frontier. Replay them after the base file on startup.
     try {
-      const delta = await readFile(path.join(this.dir, FRONTIER_DELTA_FILE), "utf8");
-      for (const line of delta.split("\n")) {
+      for await (const line of ndjsonLines(path.join(this.dir, FRONTIER_DELTA_FILE))) {
         if (!line.trim()) continue;
         try {
           const record = JSON.parse(line);
@@ -200,6 +244,7 @@ export class Frontier {
     if (!record || record.state !== URL_STATE.QUEUED) return false;
     record.focusClass = focusClass;
     record.focusAudit = audit ?? record.focusAudit ?? null;
+    this.#markMutation();
     if (persist) await this.persist();
     return true;
   }
@@ -386,6 +431,7 @@ export class Frontier {
     record.resolution = null;
     record.requestId = null;
     record.payloadDigest = null;
+    this.#markMutation();
     await this.persist();
     return true;
   }
@@ -422,7 +468,10 @@ export class Frontier {
         counts.changed++;
       }
     }
-    if (!dryRun && counts.changed > 0) await this.persist();
+    if (!dryRun && counts.changed > 0) {
+      this.#markMutation();
+      await this.persist();
+    }
     return counts;
   }
 
@@ -472,6 +521,7 @@ export class Frontier {
     // A new epoch derives a new request identity from the URL + generation.
     record.requestId = null;
     record.payloadDigest = null;
+    this.#markMutation();
     await this.persist();
     return true;
   }
@@ -517,6 +567,7 @@ export class Frontier {
     record.lastErrorAt = now;
     record.requestId = null;
     record.payloadDigest = null;
+    this.#markMutation();
     await this.persist();
     return true;
   }
@@ -594,6 +645,7 @@ export class Frontier {
       record.requestId = null;
       record.payloadDigest = null;
     }
+    this.#markMutation();
     await this.persist();
     return {
       recovered: candidates.length,
@@ -635,6 +687,7 @@ export class Frontier {
     record.lastErrorAt = now;
     if (typeof requestId === "string") record.requestId = requestId;
     if (typeof payloadDigest === "string") record.payloadDigest = payloadDigest;
+    this.#markMutation();
     await this.persist();
     return true;
   }
@@ -747,7 +800,10 @@ export class Frontier {
         }
       }
     }
-    if (changed) await this.persist();
+    if (changed) {
+      this.#markMutation();
+      await this.persist();
+    }
   }
 
   // Append changed records without rewriting the whole frontier. The base file
@@ -756,6 +812,7 @@ export class Frontier {
   async #appendDelta(records) {
     const list = (Array.isArray(records) ? records : [records]).filter(Boolean);
     if (!list.length) return;
+    this.#markMutation();
     await mkdir(this.dir, { recursive: true });
     await appendFile(
       path.join(this.dir, FRONTIER_DELTA_FILE),
@@ -764,86 +821,161 @@ export class Frontier {
     );
   }
 
-  // Persist frontier to NDJSON (atomic write via temp + rename, Windows-compatible)
+  // Persist frontier to NDJSON by streaming one record at a time. Never build
+  // the whole frontier (or a joined array of lines) as a JavaScript string:
+  // that hits V8's ~512 MiB string limit on a large accumulated frontier.
   async persist() {
-    if (!this.initialized) await this.init();
-    const file = path.join(this.dir, FRONTIER_FILE);
-    const lines = [];
-    for (const record of this.state.values()) {
-      // Omit null/undefined values for clean NDJSON; keep essential fields only
-      const clean = {
-        url: record.url,
-        state: record.state,
-        depth: record.depth,
-        parent: record.parent,
-        seed: record.seed,
-        retries: record.retries,
-        lastError: record.lastError,
-        lastErrorAt: record.lastErrorAt,
-        claimedAt: record.claimedAt,
-        completedAt: record.completedAt,
-        discoveryProvenance: record.discoveryProvenance,
-        contentHash: record.contentHash,
-        etag: record.etag ?? null,
-        lastModified: record.lastModified ?? null,
-        lastFetchedAt: record.lastFetchedAt ?? null,
-        nextCrawlAt: record.nextCrawlAt ?? null,
-        nextAttemptAt: record.nextAttemptAt ?? null,
-        rediscoveries: record.rediscoveries ?? 0,
-        rediscovery: record.rediscovery ?? false,
-        generation: record.generation ?? 0,
-        requestId: record.requestId ?? null,
-        payloadDigest: record.payloadDigest ?? null,
-        resolvedUrl: record.resolvedUrl ?? null,
-        lastResolvedUrl: record.lastResolvedUrl ?? null,
-        resolution: record.resolution ?? null,
-        focusClass: record.focusClass ?? null,
-        focusAudit: record.focusAudit ?? null,
-        focusScore: record.focusScore ?? null,
-        focusScoredAt: record.focusScoredAt ?? null,
-        ...(Array.isArray(record.requeues) && record.requeues.length ? { requeues: record.requeues } : {}),
-        ...(Array.isArray(record.recoveryHistory) && record.recoveryHistory.length
-          ? { recoveryHistory: record.recoveryHistory }
-          : {}),
-        ...(Array.isArray(record.capDeferrals) && record.capDeferrals.length
-          ? { capDeferrals: record.capDeferrals }
-          : {}),
-        ...(record.admissionDeferral ? { admissionDeferral: record.admissionDeferral } : {}),
-      };
-      lines.push(JSON.stringify(clean));
-    }
-    // Write atomically: temp file then rename (Windows-compatible)
-    const tmpFile = file + ".tmp";
-    await mkdir(this.dir, { recursive: true });
-    await writeFile(tmpFile, lines.join("\n") + (lines.length ? "\n" : ""), "utf8");
-    // Windows rename fails with EPERM if destination exists and is locked.
-    // Use a retry loop with fallback: try rename, then copy+unlink on EPERM/ENOENT.
-    const maxAttempts = 3;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const run = async () => {
+      if (!this.initialized) await this.init();
+      const file = path.join(this.dir, FRONTIER_FILE);
+      const tmpFile = file + ".tmp";
+      const startSeq = this.#mutationSeq;
+      let recordCount = 0;
+      let bytesWritten = 0;
+      let handle = null;
       try {
-        await rename(tmpFile, file);
-        try { await unlink(path.join(this.dir, FRONTIER_DELTA_FILE)); } catch { /* no delta */ }
-        return;
+        await mkdir(this.dir, { recursive: true });
+        handle = await open(tmpFile, "w");
+        for (const record of this.state.values()) {
+          // Omit null/undefined values for clean NDJSON; keep essential fields only
+          const clean = {
+            url: record.url,
+            state: record.state,
+            depth: record.depth,
+            parent: record.parent,
+            seed: record.seed,
+            retries: record.retries,
+            lastError: record.lastError,
+            lastErrorAt: record.lastErrorAt,
+            claimedAt: record.claimedAt,
+            completedAt: record.completedAt,
+            discoveryProvenance: record.discoveryProvenance,
+            contentHash: record.contentHash,
+            etag: record.etag ?? null,
+            lastModified: record.lastModified ?? null,
+            lastFetchedAt: record.lastFetchedAt ?? null,
+            nextCrawlAt: record.nextCrawlAt ?? null,
+            nextAttemptAt: record.nextAttemptAt ?? null,
+            rediscoveries: record.rediscoveries ?? 0,
+            rediscovery: record.rediscovery ?? false,
+            generation: record.generation ?? 0,
+            requestId: record.requestId ?? null,
+            payloadDigest: record.payloadDigest ?? null,
+            resolvedUrl: record.resolvedUrl ?? null,
+            lastResolvedUrl: record.lastResolvedUrl ?? null,
+            resolution: record.resolution ?? null,
+            focusClass: record.focusClass ?? null,
+            focusAudit: record.focusAudit ?? null,
+            focusScore: record.focusScore ?? null,
+            focusScoredAt: record.focusScoredAt ?? null,
+            ...(Array.isArray(record.requeues) && record.requeues.length ? { requeues: record.requeues } : {}),
+            ...(Array.isArray(record.recoveryHistory) && record.recoveryHistory.length
+              ? { recoveryHistory: record.recoveryHistory }
+              : {}),
+            ...(Array.isArray(record.capDeferrals) && record.capDeferrals.length
+              ? { capDeferrals: record.capDeferrals }
+              : {}),
+            ...(record.admissionDeferral ? { admissionDeferral: record.admissionDeferral } : {}),
+          };
+          const buffer = Buffer.from(JSON.stringify(clean) + "\n", "utf8");
+          let offset = 0;
+          while (offset < buffer.length) {
+            const { bytesWritten: written } = await handle.write(buffer, offset, buffer.length - offset, null);
+            if (!written) throw new Error(`frontier persist made no progress at record ${recordCount + 1}`);
+            offset += written;
+          }
+          recordCount += 1;
+          bytesWritten += buffer.length;
+        }
+        await handle.sync();
+        const stat = await handle.stat();
+        if (stat.size !== bytesWritten) {
+          throw new Error(`frontier temp size ${stat.size} != written ${bytesWritten}`);
+        }
       } catch (err) {
-        if (attempt === maxAttempts) throw err;
-        // On Windows, EPERM/ENOENT can occur if destination is locked.
-        // Fall back to copy + unlink (still atomic from reader perspective).
-        if (err.code === "EPERM" || err.code === "ENOENT") {
-          try {
-            await copyFile(tmpFile, file);
-            await unlink(tmpFile);
-            return;
-          } catch (copyErr) {
-            if (attempt === maxAttempts) throw copyErr;
-            // Wait briefly before retry
+        try { await handle?.close(); } catch { /* already closed */ }
+        handle = null;
+        try { await unlink(tmpFile); } catch { /* no temp */ }
+        err.operation = "frontier.persist";
+        err.recordCount = recordCount;
+        err.bytesWritten = bytesWritten;
+        err.frontierDir = this.dir;
+        throw err;
+      } finally {
+        try { await handle?.close(); } catch { /* already closed */ }
+      }
+
+      // Replace the authoritative file only after a complete, fsynced temp file.
+      // If mutations happened while the snapshot was being written, keep the
+      // delta: the snapshot may not contain them, and a later persist compacts.
+      const maxAttempts = 3;
+      let replaced = false;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          await rename(tmpFile, file);
+          replaced = true;
+          break;
+        } catch (err) {
+          if (attempt === maxAttempts) {
+            try { await unlink(tmpFile); } catch { /* no temp */ }
+            err.operation = "frontier.persist.rename";
+            err.recordCount = recordCount;
+            err.bytesWritten = bytesWritten;
+            throw err;
+          }
+          // On Windows, EPERM/ENOENT can occur if destination is locked.
+          // Fall back to copy + unlink (still atomic from reader perspective).
+          if (err.code === "EPERM" || err.code === "ENOENT") {
+            try {
+              await copyFile(tmpFile, file);
+              await unlink(tmpFile);
+              replaced = true;
+              break;
+            } catch (copyErr) {
+              if (attempt === maxAttempts) {
+                try { await unlink(tmpFile); } catch { /* no temp */ }
+                copyErr.operation = "frontier.persist.copy";
+                copyErr.recordCount = recordCount;
+                copyErr.bytesWritten = bytesWritten;
+                throw copyErr;
+              }
+              await new Promise((r) => setTimeout(r, 50 * attempt));
+            }
+          } else {
             await new Promise((r) => setTimeout(r, 50 * attempt));
           }
-        } else {
-          if (attempt === maxAttempts) throw err;
-          await new Promise((r) => setTimeout(r, 50 * attempt));
         }
       }
-    }
+      if (!replaced) throw new Error("frontier persist did not replace the authoritative file");
+      const directorySynced = await fsyncDirectory(this.dir).catch((err) => {
+        err.operation = "frontier.persist.fsync-directory";
+        err.recordCount = recordCount;
+        err.bytesWritten = bytesWritten;
+        throw err;
+      });
+      const deltaPreserved = this.#mutationSeq !== startSeq;
+      if (!deltaPreserved) {
+        try {
+          await unlink(path.join(this.dir, FRONTIER_DELTA_FILE));
+          await fsyncDirectory(this.dir);
+        } catch { /* no delta or unsupported directory sync */ }
+      }
+      this.lastPersistStats = {
+        records: recordCount,
+        bytes: bytesWritten,
+        generation: startSeq,
+        mutationSeq: this.#mutationSeq,
+        directorySynced,
+        deltaPreserved,
+        tempFile: tmpFile,
+        at: new Date().toISOString(),
+      };
+      return this.lastPersistStats;
+    };
+    // Queue snapshots. A failed earlier snapshot must not poison later attempts.
+    const queued = this.#persistChain.then(run, run);
+    this.#persistChain = queued.catch(() => {});
+    return queued;
   }
 
   // State summary for diagnostics
