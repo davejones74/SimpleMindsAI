@@ -92,7 +92,9 @@ async function reviewPending(store, scorer) {
 
 const maxCycles = Math.max(1, Number(process.env.PERPETUAL_CYCLES ?? 1));
 const idleMs = Number(process.env.PERPETUAL_IDLE_MS ?? 10_000);
-const store = await ArticleStore.open();
+const store = await ArticleStore.open(undefined, {
+  retainRawText: config.trainCorpusMode === "raw-text",
+});
 const registry = await RegistryStore.open();
 const ollama = new OllamaClient();
 const scorer = new ReviewScorer({ ollama });

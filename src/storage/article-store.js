@@ -73,8 +73,8 @@ const COLLECTIONS = {
 const LEGACY_FILES = ["prompts.ndjson", "completions.ndjson", "rewards.ndjson", "state.ndjson", "runs.ndjson"];
 
 export class ArticleStore {
-  static async open(dir = process.env.ARTICLE_DIR ?? process.env.BUFFER_DIR ?? path.resolve("data", "articles"), { readOnly = false, policy = DEFAULT_POLICY, domainRegistry = null, languageFilter = config.languageFilter, missionTexts = [], missionRelevanceEnabled = config.missionRelevanceEnabled, licence = config.licence } = {}) {
-    const s = new ArticleStore(dir, { readOnly, policy, domainRegistry, languageFilter, missionTexts, missionRelevanceEnabled, licence });
+  static async open(dir = process.env.ARTICLE_DIR ?? process.env.BUFFER_DIR ?? path.resolve("data", "articles"), { readOnly = false, retainRawText = true, policy = DEFAULT_POLICY, domainRegistry = null, languageFilter = config.languageFilter, missionTexts = [], missionRelevanceEnabled = config.missionRelevanceEnabled, licence = config.licence } = {}) {
+    const s = new ArticleStore(dir, { readOnly, retainRawText, policy, domainRegistry, languageFilter, missionTexts, missionRelevanceEnabled, licence });
     await s.#loadFromDisk();
     return s;
   }
@@ -89,10 +89,15 @@ export class ArticleStore {
    * workspace's completed trial) can never create or mutate a file. Every
    * mutating method throws.
    */
-  constructor(dir, { policy = DEFAULT_POLICY, readOnly = false, domainRegistry = null, languageFilter = config.languageFilter, missionTexts = [], missionRelevanceEnabled = config.missionRelevanceEnabled, licence = config.licence } = {}) {
+  constructor(dir, { policy = DEFAULT_POLICY, readOnly = false, retainRawText = true, domainRegistry = null, languageFilter = config.languageFilter, missionTexts = [], missionRelevanceEnabled = config.missionRelevanceEnabled, licence = config.licence } = {}) {
     this.dir = dir;
     this.policy = policy;
     this.readOnly = readOnly;
+    // rawText is useful provenance/debug data and is required by raw-text
+    // corpus mode, but it dominates the in-memory footprint (1.9 GB of source
+    // text in the production ledger). Callers that only need curated `text`
+    // may keep it durable on disk without retaining it in every article object.
+    this.retainRawText = retainRawText !== false;
     this.domainRegistry = domainRegistry;
     // Ingest-time language backstop. When no filter is supplied it is resolved
     // from `config.languageFilter`, so every entry point (server, CLI,
@@ -166,6 +171,7 @@ export class ArticleStore {
     };
 
     for (const rec of await lines(COLLECTIONS.articles)) {
+      if (!this.retainRawText) delete rec.rawText;
       this.articles.set(rec.articleId, rec);
       this.articleOrder.push(rec.articleId);
       this.byHash.set(rec.contentHash, rec.articleId);
@@ -511,12 +517,18 @@ const rec = {
       consumedAt: null,
       consumedRef: null,
     };
-    this.articles.set(articleId, rec);
+    // Persist the complete record (including rawText) to disk, but keep the
+    // large pre-curation source out of in-memory records when the caller has
+    // opted out. This preserves durable provenance and raw-text replay while
+    // bounding long-lived process memory.
+    const memoryRecord = this.retainRawText ? rec : { ...rec };
+    if (!this.retainRawText) delete memoryRecord.rawText;
+    this.articles.set(articleId, memoryRecord);
     this.articleOrder.push(articleId);
     this.byHash.set(hash, articleId);
     await this.#persist("articles", rec);
     await this.#event({ type: "status", articleId, to: rec.status, actor: AUTHORITY.AUTOMATION, reason: reasons.join(",") || "ingested" });
-    return { ...rec, deduped: false, ...(languageVerdict ? { languageVerdict } : {}) };
+    return { ...memoryRecord, deduped: false, ...(languageVerdict ? { languageVerdict } : {}) };
   }
 
   // --------------------------------------------------------------- reads

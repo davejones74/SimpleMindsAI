@@ -86,6 +86,29 @@ test("source→curated provenance is persisted and survives reopen", async () =>
   await reopened.close();
 });
 
+test("retainRawText=false bounds in-memory articles while keeping durable rawText", async () => {
+  const dir = tmp();
+  const rawText = "RAW FETCHED PAGE ".repeat(1000);
+  const store = await ArticleStore.open(dir, { retainRawText: false });
+  const a = await store.ingestArticle({
+    text: "Curated prose retained in memory.",
+    domain: "general",
+    rawText,
+    sourceUrl: "https://example.test/raw",
+  });
+  assert.equal(a.rawText, undefined);
+  assert.equal(store.getArticle(a.articleId).rawText, undefined);
+  await store.close();
+
+  const disk = await import("node:fs/promises");
+  const line = (await disk.readFile(path.join(dir, "articles.ndjson"), "utf8")).trim().split("\n").at(-1);
+  assert.equal(JSON.parse(line).rawText, rawText);
+
+  const reopened = await ArticleStore.open(dir, { retainRawText: true });
+  assert.equal(reopened.getArticle(a.articleId).rawText, rawText);
+  await reopened.close();
+});
+
 test("articles ingested without provenance omit those fields (back-compat)", async () => {
   const store = await ArticleStore.open(tmp());
   const a = await store.ingestArticle({ text: "Plain article with no fetch provenance.", domain: "general" });
