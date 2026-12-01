@@ -65,6 +65,44 @@ test("pipeline readiness uses the same selector path and reports authoritative q
   assert.equal(out.integrity.ok, true);
 });
 
+test("readiness uses current selector supply and reports an abandoned snapshot separately", async () => {
+  const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-snapshots-"));
+  const staleFile = path.join(snapshotsDir, "dataset-20260101-1-deadbeef.jsonl");
+  writeFileSync(staleFile, [
+    JSON.stringify({ articleId: "stale-train", corpusRole: "train", text: prose }),
+    JSON.stringify({ articleId: "stale-validation", corpusRole: "validation", text: prose }),
+  ].join("\n") + "\n");
+
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "s1", contentHash: "h1", consumedAt: null },
+    { articleId: "a2", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a2", sourceDomain: "example.org", fetchedContentHash: "s2", contentHash: "h2", consumedAt: null },
+  ];
+  const store = fakeStore(articles);
+  store.listContributions = () => [];
+  const out = await buildKnowledgePipeline({
+    store,
+    registry: { listRuns: () => [] },
+    config,
+    tokenizerPath: "fake-tokenizer",
+    measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    snapshotsDir,
+    pythonStorePath: "/tmp/none",
+  });
+
+  assert.equal(out.readiness.ready, true);
+  assert.equal(out.readiness.selectionSource, "selector");
+  assert.equal(out.readiness.freshArticles, 2);
+  assert.equal(out.readiness.freshTokens, 160);
+  assert.equal(out.readiness.selectorFreshArticles, 2);
+  assert.equal(out.readiness.selectorFreshTokens, 160);
+  assert.equal(out.readiness.snapshot.freshArticles, 1);
+  assert.equal(out.readiness.snapshot.freshTokens, 80);
+  assert.equal(out.readiness.snapshot.usableForNextRun, false);
+  assert.match(out.readiness.snapshot.reason, /abandoned/);
+  assert.equal(out.readiness.snapshot.sha256.length, 64);
+  assert.equal(out.integrity.ok, true);
+});
+
 test("run membership and article history retain rejected-run provenance", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sma-pipeline-"));
   const file = path.join(dir, "run-1.jsonl");

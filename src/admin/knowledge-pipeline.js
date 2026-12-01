@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { config as defaultConfig } from "../config.js";
 import { collectRowsFromArticles, trimReplayToFreshTarget } from "../dataset/snapshot.js";
@@ -206,35 +207,60 @@ export async function buildKnowledgePipeline({
     seqLen: config.trainSeqLen,
   });
   // A snapshot is the last *training batch*, not the next batch. Once the run
-  // that consumed it has completed, its fresh IDs are historical; comparing them
-  // with the next selector result would be meaningless and would make readiness
-  // look permanently "ready" for an already-consumed batch.
-  const snapshotIsHistorical = Boolean(snapshotSelection) && snapshotSelection.freshArticleIds.every((id) => {
-    const article = typeof store.getArticle === "function" ? store.getArticle(id) : null;
-    return Boolean(article?.consumedAt);
-  });
-  const useSnapshot = Boolean(snapshotSelection) && !snapshotIsHistorical && !strictFreshOnly;
-  if (useSnapshot) {
-    freshArticleIds = snapshotSelection.freshArticleIds;
-    freshTokens = snapshotSelection.freshTokens;
-    replayArticleIds = snapshotSelection.replayArticleIds;
-    replayTokens = snapshotSelection.replayTokens;
-  }
+  // that consumed it has completed, its fresh IDs are historical; an
+  // unregistered file left behind by a stopped/failed attempt is not a pending
+  // batch either. Readiness must describe the current selector supply that the
+  // next lifecycle call will use; a snapshot is reported separately and never
+  // substituted for that supply.
+  const snapshotIsHistorical = Boolean(snapshotSelection) && snapshotSelection.freshArticleIds.length > 0
+    && snapshotSelection.freshArticleIds.every((id) => {
+      const article = typeof store.getArticle === "function" ? store.getArticle(id) : null;
+      return Boolean(article?.consumedAt);
+    });
+  const snapshotRun = snapshotSelection
+    ? (runs ?? []).find((run) => run.datasetFile && path.resolve(run.datasetFile) === path.resolve(snapshotSelection.file)) ?? null
+    : null;
+  const snapshotRunActive = Boolean(snapshotRun) && ["created", "running", "evaluating"].includes(snapshotRun.status);
+  const snapshotReason = !snapshotSelection
+    ? null
+    : snapshotIsHistorical
+      ? "fresh rows are already consumed"
+      : snapshotRunActive
+        ? "associated with an active training run"
+        : snapshotRun
+          ? `last associated run is ${snapshotRun.status}`
+          : "no registered training run owns this snapshot; treated as abandoned";
+  const snapshotInfo = snapshotSelection ? {
+    at: snapshotSelection.at,
+    file: snapshotSelection.file,
+    datasetId: path.basename(snapshotSelection.file).replace(/\.jsonl$/, ""),
+    sha256: snapshotSelection.sha256,
+    freshArticles: snapshotSelection.freshArticleIds.length,
+    freshTokens: snapshotSelection.freshTokens,
+    replayArticles: snapshotSelection.replayArticleIds.length,
+    replayTokens: snapshotSelection.replayTokens,
+    historical: snapshotIsHistorical,
+    usableForNextRun: snapshotRunActive && !snapshotIsHistorical,
+    associatedRun: snapshotRun ? { runId: snapshotRun.runId, status: snapshotRun.status } : null,
+    reason: snapshotReason,
+  } : null;
   const requiredFreshTokens = Number(config.trainMinFreshTokens) || 0;
   const validationBlocks = bank?.manifest?.selectedBlocks ?? null;
   const requiredValidationBlocks = Number(config.trainValBlocks) || 0;
   const validationReady = !config.validationBank?.enabled || (validationBlocks !== null && validationBlocks >= requiredValidationBlocks);
-  const ready = freshTokens >= requiredFreshTokens && validationReady;
+  const ready = measured.authoritative && freshTokens >= requiredFreshTokens && validationReady;
   const trainingFreshTokens = training?.status === "waiting" && Number.isFinite(Number(training.meta?.tokens))
     ? Number(training.meta.tokens)
     : null;
   const trainingPreflightMissing = trainingFreshTokens == null ? null : Math.max(0, requiredFreshTokens - trainingFreshTokens);
   const missingFreshTokens = Math.max(0, requiredFreshTokens - freshTokens);
-  const limitingCondition = !validationReady
-    ? "validation-bank"
-    : missingFreshTokens > 0
-      ? "fresh-tokens"
-      : "ready";
+  const limitingCondition = !measured.authoritative
+    ? "tokenizer"
+    : !validationReady
+      ? "validation-bank"
+      : missingFreshTokens > 0
+        ? "fresh-tokens"
+        : "ready";
 
   const byStatus = stats.byStatus ?? {};
   const awaitingReview = (byStatus.INGESTED ?? 0) + (byStatus.PENDING_REVIEW ?? 0) + (byStatus.UNRESOLVED ?? 0);
@@ -323,12 +349,7 @@ export async function buildKnowledgePipeline({
   if (freshArticleIds.length > (stats.trainable ?? 0)) integrityWarnings.push("fresh-trainable selection exceeds store trainable count");
   if (!measured.authoritative) integrityWarnings.push(`fresh-token count is estimated: ${measured.reason}`);
   if (trainingFreshTokens != null && Math.abs(trainingFreshTokens - freshTokens) > 1) {
-    integrityWarnings.push(`latest-snapshot fresh tokens (${freshTokens}) differ from the training preflight (${trainingFreshTokens})`);
-  }
-  const sameFreshIds = selectorFreshArticleIds.length === freshArticleIds.length
-    && [...selectorFreshArticleIds].sort().join(",") === [...freshArticleIds].sort().join(",");
-  if (useSnapshot && (selectorFreshTokens !== freshTokens || !sameFreshIds)) {
-    integrityWarnings.push(`selector-derived fresh tokens (${selectorFreshTokens}) differ from the pending training snapshot (${freshTokens})`);
+    integrityWarnings.push(`selector fresh tokens (${freshTokens}) differ from the training preflight (${trainingFreshTokens})`);
   }
 
   return {
@@ -359,16 +380,12 @@ export async function buildKnowledgePipeline({
       replayRequestedPercent: Number(config.trainReplayRequestedPercent ?? config.trainReplayPercent ?? 0),
       replayEffectivePercent: Number(config.trainReplayPercent ?? 0),
       replayShareOfTotalTokens: (freshTokens + replayTokens) > 0 ? replayTokens / (freshTokens + replayTokens) : 0,
-      selectionSource: useSnapshot ? "pending-snapshot" : "selector",
+      selectionSource: "selector",
       strictFreshOnly: Boolean(strictFreshOnly),
       strictFresh: collected.stats?.strictFresh ?? null,
-      selectionAt: useSnapshot ? snapshotSelection.at : null,
-      lastSnapshot: snapshotSelection ? {
-        at: snapshotSelection.at,
-        freshArticles: snapshotSelection.freshArticleIds.length,
-        freshTokens: snapshotSelection.freshTokens,
-        historical: snapshotIsHistorical,
-      } : null,
+      selectionAt: null,
+      snapshot: snapshotInfo,
+      lastSnapshot: snapshotInfo,
       requiredFreshTokens,
       missingFreshTokens,
       trainingPreflightTokens: trainingFreshTokens,
@@ -411,6 +428,8 @@ async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, to
       .sort((a, b) => b.at - a.at);
     if (!files.length) return null;
     const file = path.join(dir, files[0].name);
+    const raw = readFileSync(file);
+    const sha256 = createHash("sha256").update(raw).digest("hex");
     const rows = safeReadRows(file);
     const freshRows = rows.filter((row) => row.corpusRole !== "replay" && row.corpusRole !== "validation");
     const replayRows = rows.filter((row) => row.corpusRole === "replay");
@@ -426,6 +445,7 @@ async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, to
     return {
       at: new Date(files[0].at).toISOString(),
       file,
+      sha256,
       freshArticleIds: freshRows.map((row) => row.articleId),
       replayArticleIds: replayRows.map((row) => row.articleId),
       freshTokens: freshRows.reduce((n, row) => n + tokensFor(row), 0),

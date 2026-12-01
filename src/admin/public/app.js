@@ -433,6 +433,7 @@ function renderDashboard() {
         </div>
         <div class="small ${r.ready ? "" : "warn"}" style="margin-top:10px">${esc(limiting)}</div>
         ${r.measurementReason ? `<div class="small muted">${esc(r.measurementReason)}</div>` : ""}
+        ${r.snapshot ? `<div class="small muted">Latest snapshot: ${esc(r.snapshot.datasetId ?? "—")} · ${fmt(r.snapshot.freshTokens)} fresh tokens · ${esc(r.snapshot.reason ?? "reported separately")}${r.snapshot.sha256 ? ` · ${esc(shortHash(r.snapshot.sha256))}` : ""}</div>` : ""}
       ` : `<div class="muted">Authoritative readiness is unavailable.</div>`}
     </div>
     ${integrity && !integrity.ok ? `<div class="panel notice"><div class="title warn">Queue reconciliation warnings</div><ul class="small">${integrity.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
