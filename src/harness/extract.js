@@ -69,6 +69,7 @@ function loadReadability() {
     depsPromise = Promise.all([import("@mozilla/readability"), import("jsdom")]).then(([readability, jsdom]) => ({
       Readability: readability.Readability,
       JSDOM: jsdom.JSDOM,
+      VirtualConsole: jsdom.VirtualConsole,
     }));
   }
   return depsPromise;
@@ -94,8 +95,19 @@ export async function extractDocument(html, { mode = "legacy" } = {}) {
     return { title: legacy.title, text: legacy.text, mode: "legacy", fallback: false, readableChars: legacy.text.length };
   }
   try {
-    const { Readability, JSDOM } = await loadReadability();
-    const dom = new JSDOM(String(html ?? ""), { url: "https://example.invalid/" });
+    const { Readability, JSDOM, VirtualConsole } = await loadReadability();
+    // jsdom parses every source page's <style> rules while building the DOM.
+    // Malformed third-party CSS is handled gracefully by dropping the invalid
+    // rules, but jsdom's default virtual console still forwards each resulting
+    // css-parsing notice to console.error. Those notices are source-page noise,
+    // not application CSS failures, and Readability does not rely on styling.
+    // Drop only this known benign class; preserve every other JSDOM error.
+    const virtualConsole = new VirtualConsole();
+    virtualConsole.on("jsdomError", (err) => {
+      if (err?.type === "css-parsing") return;
+      console.error(err);
+    });
+    const dom = new JSDOM(String(html ?? ""), { url: "https://example.invalid/", virtualConsole });
     const article = new Readability(dom.window.document).parse();
     const text = stripExtractedBoilerplate(collapse(article?.textContent ?? ""));
     if (text.length >= MIN_READABLE_CHARS) {

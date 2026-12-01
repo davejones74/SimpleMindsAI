@@ -44,6 +44,23 @@ test("readability extraction returns the article body and drops chrome", async (
   assert.ok(!/All rights reserved/.test(out.text), "footer chrome should be removed");
 });
 
+test("readability does not forward benign third-party CSS parse noise", async () => {
+  const html = HTML.replace(
+    "</head>",
+    '<style>body { color: red; @@@ }</style></head>',
+  );
+  const original = console.error;
+  const reported = [];
+  console.error = (...args) => reported.push(args);
+  try {
+    const out = await extractDocument(html, { mode: "readability" });
+    assert.ok(out.text.includes("steam engine"), out.text.slice(0, 200));
+  } finally {
+    console.error = original;
+  }
+  assert.deepEqual(reported, [], "CSS parsing noise must not reach console.error");
+});
+
 test("extraction is reversible: an unrecognised mode falls back to legacy", async () => {
   const out = await extractDocument(HTML, { mode: "not-a-mode" });
   assert.equal(out.text, htmlToText(HTML).text);
