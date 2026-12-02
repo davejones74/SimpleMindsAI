@@ -4,7 +4,8 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory } from "../src/admin/knowledge-pipeline.js";
+import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey } from "../src/admin/knowledge-pipeline.js";
+import { collectRowsFromArticles } from "../src/dataset/snapshot.js";
 
 const prose = "This is a complete sentence about a coherent subject. It contains a clear subject and predicate, and it ends with punctuation. The paragraph develops one idea before moving to the next. A second short paragraph completes the prose sample with enough words to satisfy the substantive-text rule. ".repeat(3);
 
@@ -97,10 +98,98 @@ test("readiness uses current selector supply and reports an abandoned snapshot s
   assert.equal(out.readiness.selectorFreshTokens, 160);
   assert.equal(out.readiness.snapshot.freshArticles, 1);
   assert.equal(out.readiness.snapshot.freshTokens, 80);
+  assert.equal(out.readiness.snapshot.status, "abandoned");
   assert.equal(out.readiness.snapshot.usableForNextRun, false);
   assert.match(out.readiness.snapshot.reason, /abandoned/);
   assert.equal(out.readiness.snapshot.sha256.length, 64);
   assert.equal(out.integrity.ok, true);
+
+  const lifecycleSelection = collectRowsFromArticles(store, {
+    limit: config.snapshotLimit,
+    replayPercent: config.trainReplayPercent,
+    validationBlocks: config.trainValBlocks,
+    validationSeqLen: config.trainSeqLen,
+    corpusMode: config.trainCorpusMode,
+    deferValidationPartition: true,
+    historicalArticleIds: null,
+    evalGuard: null,
+    strictFreshOnly: false,
+  });
+  assert.deepEqual(
+    [...out.readiness.freshArticleIds].sort(),
+    [...lifecycleSelection.freshArticleIds].sort(),
+    "default readiness must describe the default lifecycle selector",
+  );
+});
+
+test("snapshot status distinguishes historical and current snapshots", async () => {
+  const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-status-snapshots-"));
+  const snapshot = path.join(snapshotsDir, "dataset-20260101-1-deadbeef.jsonl");
+  writeFileSync(snapshot, JSON.stringify({ articleId: "snap-a", corpusRole: "train", text: prose }) + "\n");
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "s1", contentHash: "h1", consumedAt: null },
+    { articleId: "a2", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a2", sourceDomain: "example.org", fetchedContentHash: "s2", contentHash: "h2", consumedAt: null },
+  ];
+  const store = fakeStore(articles);
+  store.listContributions = () => [];
+  const args = {
+    store,
+    config,
+    tokenizerPath: "fake-tokenizer",
+    measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    snapshotsDir,
+    pythonStorePath: "/tmp/none",
+  };
+
+  store.getArticle = (id) => (id === "snap-a" ? { consumedAt: "2026-01-01T00:00:00Z" } : articles.find((a) => a.articleId === id) ?? null);
+  const historical = await buildKnowledgePipeline({ ...args, registry: { listRuns: () => [] } });
+  assert.equal(historical.readiness.snapshot.status, "historical");
+  assert.equal(historical.readiness.snapshot.historical, true);
+  assert.equal(historical.readiness.snapshot.usableForNextRun, false);
+
+  store.getArticle = (id) => articles.find((a) => a.articleId === id) ?? null;
+  const current = await buildKnowledgePipeline({
+    ...args,
+    registry: {
+      listRuns: () => [{ runId: "run-current", status: "running", datasetFile: snapshot }],
+    },
+  });
+  assert.equal(current.readiness.snapshot.status, "current");
+  assert.equal(current.readiness.snapshot.usableForNextRun, true);
+  assert.equal(current.readiness.snapshot.associatedRun.runId, "run-current");
+});
+
+test("readiness cache key includes selector, snapshot, validation-bank and run state", () => {
+  const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-cache-snapshots-"));
+  const bankDir = mkdtempSync(path.join(tmpdir(), "sma-cache-bank-"));
+  const snapshot = path.join(snapshotsDir, "dataset-20260101-1-deadbeef.jsonl");
+  writeFileSync(snapshot, JSON.stringify({ articleId: "a1", corpusRole: "train", text: prose }) + "\n");
+  writeFileSync(path.join(bankDir, "active.json"), JSON.stringify({ bankVersion: "vb-1" }));
+  const store = { getStats: () => ({ totalArticles: 1, trainable: 1 }) };
+  const baseArgs = {
+    workspaceId: "development",
+    store,
+    config,
+    strictFreshOnly: false,
+    snapshotsDir,
+    validationBanksDir: bankDir,
+    evaluationDir: null,
+    pythonStorePath: null,
+    runs: [{ runId: "run-1", status: "running", datasetFile: snapshot }],
+    jobs: [{ jobId: "job-1", kind: "training", status: "running", updatedAt: "2026-01-01T00:00:00Z" }],
+    changeSeq: 1,
+  };
+  const key = (overrides = {}) => readinessCacheKey({ ...baseArgs, ...overrides });
+  const base = key();
+  assert.notEqual(base, key({ strictFreshOnly: true }), "strict mode must invalidate");
+  writeFileSync(path.join(bankDir, "active.json"), JSON.stringify({ bankVersion: "vb-2", longer: true }));
+  assert.notEqual(base, key(), "validation-bank change must invalidate");
+  writeFileSync(snapshot, JSON.stringify({ articleId: "a2", corpusRole: "train", text: prose + "extra" }) + "\n");
+  assert.notEqual(base, key(), "snapshot change must invalidate");
+  assert.notEqual(base, key({ runs: [{ ...baseArgs.runs[0], status: "completed" }] }), "run status must invalidate");
+  assert.notEqual(base, key({ jobs: [{ ...baseArgs.jobs[0], status: "completed" }] }), "job status must invalidate");
+  assert.notEqual(base, key({ config: { ...config, trainMinFreshTokens: 7000 } }), "selection policy must invalidate");
+  assert.notEqual(base, key({ changeSeq: 2 }), "change feed sequence must invalidate");
 });
 
 test("run membership and article history retain rejected-run provenance", () => {

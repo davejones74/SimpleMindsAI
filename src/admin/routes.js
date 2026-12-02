@@ -23,7 +23,7 @@ import {
   summarizeRunOutcomes,
 } from "./metrics.js";
 import { config } from "../config.js";
-import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory } from "./knowledge-pipeline.js";
+import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey } from "./knowledge-pipeline.js";
 import { validateBlueprint } from "./public/brain/schema.js";
 import { buildKnowledgeAccumulation } from "./knowledge-accumulation.js";
 
@@ -185,7 +185,22 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
     const w = req.workspace;
     const refresh = req.query?.refresh === "1";
     const strictFreshOnly = req.query?.strictFreshOnly === "1";
-    const key = `${w.id}:${w.services.store.getStats().totalArticles}:${w.services.store.getStats().trainable}:strict=${strictFreshOnly}`;
+    const activeJobs = ["learning", "training", "review"]
+      .map((kind) => supervisor?.activeJobOfKind?.(kind) ?? null)
+      .filter(Boolean);
+    const key = readinessCacheKey({
+      workspaceId: w.id,
+      store: w.services.store,
+      config,
+      strictFreshOnly,
+      snapshotsDir: w.paths?.snapshots ?? config.paths.snapshots,
+      validationBanksDir: config.paths.validationBanks,
+      evaluationDir: config.paths.evaluation,
+      pythonStorePath: w.pythonStorePath ?? pythonStorePath,
+      runs: w.services.registry.listRuns(),
+      jobs: activeJobs,
+      changeSeq: changeFeed?.currentSeq?.() ?? 0,
+    });
     if (!refresh && pipelineCache.key === key && Date.now() - pipelineCache.at < 15_000) {
       return ok(res, { ...pipelineCache.value, cached: true });
     }

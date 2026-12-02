@@ -44,6 +44,102 @@ function lastRun(registry) {
   } catch { return null; }
 }
 
+function fileFingerprint(file) {
+  if (!file) return null;
+  try {
+    const stat = statSync(file);
+    return `${file}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+function latestSnapshotFingerprint(dir) {
+  try {
+    const files = readdirSync(dir)
+      .filter((name) => /^dataset-.*\.jsonl$/.test(name))
+      .map((name) => ({ name, file: path.join(dir, name), at: statSync(path.join(dir, name)).mtimeMs }))
+      .sort((a, b) => b.at - a.at);
+    return files.length ? `${files[0].name}:${fileFingerprint(files[0].file)}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function directoryFingerprint(dir) {
+  try {
+    return readdirSync(dir)
+      .sort()
+      .map((name) => fileFingerprint(path.join(dir, name)) ?? `${name}:missing`)
+      .join("|");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cache key for /api/admin/knowledge-pipeline.
+ *
+ * Readiness is derived from the live store, selection policy, validation bank
+ * and the latest run/snapshot state. Caching only totalArticles/trainable was
+ * insufficient: a validation-bank change or a run/snapshot status transition
+ * could leave an outdated READY response visible for the full TTL.
+ */
+export function readinessCacheKey({
+  workspaceId = null,
+  store = null,
+  config = defaultConfig,
+  strictFreshOnly = false,
+  snapshotsDir = config.paths?.snapshots ?? null,
+  validationBanksDir = config.paths?.validationBanks ?? null,
+  evaluationDir = config.paths?.evaluation ?? null,
+  pythonStorePath = config.pythonStore ?? null,
+  runs = [],
+  jobs = [],
+  changeSeq = 0,
+} = {}) {
+  const stats = store?.getStats?.() ?? null;
+  const selection = {
+    strictFreshOnly: Boolean(strictFreshOnly),
+    snapshotLimit: config.snapshotLimit,
+    trainMinFreshTokens: config.trainMinFreshTokens,
+    trainMinDistinctSources: config.trainMinDistinctSources,
+    trainReplaySelectionEnabled: config.trainReplaySelectionEnabled,
+    trainReplayRequestedPercent: config.trainReplayRequestedPercent,
+    trainReplayPercent: config.trainReplayPercent,
+    trainCorpusMode: config.trainCorpusMode,
+    trainValidationPolicy: config.trainValidationPolicy,
+    trainValidationRequireProspective: config.trainValidationRequireProspective,
+    trainMaxSourceTokenShare: config.trainMaxSourceTokenShare,
+    trainMaxPublisherTokenShare: config.trainMaxPublisherTokenShare,
+    curatorMaxUnitsPerSource: config.curatorMaxUnitsPerSource,
+    trainRequireProseQuality: config.trainRequireProseQuality,
+    trainRequireMissionFocus: config.trainRequireMissionFocus,
+    evalDatasetId: config.evalDatasetId,
+    broadEvalDatasetId: config.broadEvalDatasetId,
+    promoteBroadEvalSet: config.promoteBroadEvalSet,
+    trainValBlocks: config.trainValBlocks,
+    validationBank: config.validationBank,
+  };
+  const runState = (runs ?? []).map((run) => `${run.runId}:${run.status}:${run.datasetFile ?? ""}`).join("|");
+  const jobState = (jobs ?? []).map((job) => `${job.jobId}:${job.kind}:${job.status}:${job.updatedAt ?? ""}`).join("|");
+  const pointerState = pythonStorePath
+    ? `${fileFingerprint(path.join(pythonStorePath, "active.json"))}:${fileFingerprint(path.join(pythonStorePath, "working.json"))}`
+    : null;
+  return JSON.stringify({
+    workspaceId,
+    stats,
+    selection,
+    snapshots: latestSnapshotFingerprint(snapshotsDir),
+    validationBank: validationBanksDir ? fileFingerprint(path.join(validationBanksDir, "active.json")) : null,
+    evaluation: directoryFingerprint(evaluationDir),
+    pointers: pointerState,
+    runs: runState,
+    jobs: jobState,
+    changeSeq,
+  });
+}
+
 /**
  * Authoritative knowledge pipeline view.
  *
@@ -221,6 +317,13 @@ export async function buildKnowledgePipeline({
     ? (runs ?? []).find((run) => run.datasetFile && path.resolve(run.datasetFile) === path.resolve(snapshotSelection.file)) ?? null
     : null;
   const snapshotRunActive = Boolean(snapshotRun) && ["created", "running", "evaluating"].includes(snapshotRun.status);
+  const snapshotStatus = !snapshotSelection
+    ? null
+    : snapshotRunActive
+      ? "current"
+      : snapshotIsHistorical || snapshotRun
+        ? "historical"
+        : "abandoned";
   const snapshotReason = !snapshotSelection
     ? null
     : snapshotIsHistorical
@@ -235,6 +338,7 @@ export async function buildKnowledgePipeline({
     file: snapshotSelection.file,
     datasetId: path.basename(snapshotSelection.file).replace(/\.jsonl$/, ""),
     sha256: snapshotSelection.sha256,
+    status: snapshotStatus,
     freshArticles: snapshotSelection.freshArticleIds.length,
     freshTokens: snapshotSelection.freshTokens,
     replayArticles: snapshotSelection.replayArticleIds.length,
