@@ -54,14 +54,54 @@ function fileFingerprint(file) {
   }
 }
 
-function latestSnapshotFingerprint(dir) {
+export function createSnapshotFingerprintCache() {
+  return { scans: 0, entries: new Map() };
+}
+
+const defaultSnapshotFingerprintCache = createSnapshotFingerprintCache();
+
+function latestSnapshotFingerprint(dir, cache = defaultSnapshotFingerprintCache) {
+  if (!dir) return null;
+  let dirStat;
+  try {
+    dirStat = statSync(dir);
+  } catch {
+    cache.entries.delete(dir);
+    return null;
+  }
+  const dirKey = `${dirStat.mtimeMs}:${dirStat.ctimeMs}:${dirStat.size}`;
+  const cached = cache.entries.get(dir);
+  if (cached && cached.dirKey === dirKey) {
+    if (cached.latestFile) {
+      try {
+        const latestStat = statSync(cached.latestFile);
+        const latestFingerprint = `${cached.latestFile}:${latestStat.size}:${latestStat.mtimeMs}`;
+        if (latestFingerprint === cached.fingerprint) return cached.fingerprint;
+        cached.fingerprint = latestFingerprint;
+        return latestFingerprint;
+      } catch {
+        // The cached latest file disappeared; fall through to a directory scan.
+      }
+    } else {
+      return cached.fingerprint;
+    }
+  }
+  cache.scans += 1;
   try {
     const files = readdirSync(dir)
       .filter((name) => /^dataset-.*\.jsonl$/.test(name))
       .map((name) => ({ name, file: path.join(dir, name), at: statSync(path.join(dir, name)).mtimeMs }))
       .sort((a, b) => b.at - a.at);
-    return files.length ? `${files[0].name}:${fileFingerprint(files[0].file)}` : null;
+    if (!files.length) {
+      cache.entries.set(dir, { dirKey, latestFile: null, fingerprint: null });
+      return null;
+    }
+    const latest = files[0];
+    const fingerprint = fileFingerprint(latest.file);
+    cache.entries.set(dir, { dirKey, latestFile: latest.file, fingerprint });
+    return fingerprint;
   } catch {
+    cache.entries.delete(dir);
     return null;
   }
 }
@@ -97,6 +137,7 @@ export function readinessCacheKey({
   runs = [],
   jobs = [],
   changeSeq = 0,
+  snapshotCache = defaultSnapshotFingerprintCache,
 } = {}) {
   const stats = store?.getStats?.() ?? null;
   const selection = {
@@ -141,7 +182,7 @@ export function readinessCacheKey({
     workspaceId,
     stats,
     selection,
-    snapshots: latestSnapshotFingerprint(snapshotsDir),
+    snapshots: latestSnapshotFingerprint(snapshotsDir, snapshotCache),
     validationBank: validationBanksDir ? fileFingerprint(path.join(validationBanksDir, "active.json")) : null,
     evaluation: directoryFingerprint(evaluationDir),
     pointers: pointerState,

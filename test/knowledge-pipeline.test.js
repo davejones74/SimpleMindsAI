@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey } from "../src/admin/knowledge-pipeline.js";
+import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey, createSnapshotFingerprintCache } from "../src/admin/knowledge-pipeline.js";
 import { collectRowsFromArticles } from "../src/dataset/snapshot.js";
 
 const prose = "This is a complete sentence about a coherent subject. It contains a clear subject and predicate, and it ends with punctuation. The paragraph develops one idea before moving to the next. A second short paragraph completes the prose sample with enough words to satisfy the substantive-text rule. ".repeat(3);
@@ -166,6 +166,7 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
   writeFileSync(snapshot, JSON.stringify({ articleId: "a1", corpusRole: "train", text: prose }) + "\n");
   writeFileSync(path.join(bankDir, "active.json"), JSON.stringify({ bankVersion: "vb-1" }));
   const store = { getStats: () => ({ totalArticles: 1, trainable: 1 }) };
+  const snapshotCache = createSnapshotFingerprintCache();
   const baseArgs = {
     workspaceId: "development",
     store,
@@ -178,14 +179,26 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
     runs: [{ runId: "run-1", status: "running", datasetFile: snapshot }],
     jobs: [{ jobId: "job-1", kind: "training", status: "running", updatedAt: "2026-01-01T00:00:00Z" }],
     changeSeq: 1,
+    snapshotCache,
   };
   const key = (overrides = {}) => readinessCacheKey({ ...baseArgs, ...overrides });
   const base = key();
+  assert.equal(snapshotCache.scans, 1, "first key computes the snapshot fingerprint");
+  assert.equal(key(), base, "unchanged inputs reuse the readiness key");
+  assert.equal(snapshotCache.scans, 1, "cache hit does not rescan the snapshot directory");
   assert.notEqual(base, key({ strictFreshOnly: true }), "strict mode must invalidate");
   writeFileSync(path.join(bankDir, "active.json"), JSON.stringify({ bankVersion: "vb-2", longer: true }));
   assert.notEqual(base, key(), "validation-bank change must invalidate");
   writeFileSync(snapshot, JSON.stringify({ articleId: "a2", corpusRole: "train", text: prose + "extra" }) + "\n");
-  assert.notEqual(base, key(), "snapshot change must invalidate");
+  assert.notEqual(base, key(), "snapshot metadata change must invalidate");
+  assert.equal(snapshotCache.scans, 1, "latest-file metadata change is detected without a directory scan");
+  const secondSnapshot = path.join(snapshotsDir, "dataset-20260102-2-feedface.jsonl");
+  writeFileSync(secondSnapshot, JSON.stringify({ articleId: "a3", corpusRole: "train", text: prose }) + "\n");
+  assert.notEqual(base, key(), "new snapshot must invalidate");
+  assert.equal(snapshotCache.scans, 2, "new snapshot triggers one directory scan");
+  unlinkSync(secondSnapshot);
+  assert.notEqual(base, key(), "snapshot removal must invalidate");
+  assert.equal(snapshotCache.scans, 3, "snapshot removal triggers one directory scan");
   assert.notEqual(base, key({ runs: [{ ...baseArgs.runs[0], status: "completed" }] }), "run status must invalidate");
   assert.notEqual(base, key({ jobs: [{ ...baseArgs.jobs[0], status: "completed" }] }), "job status must invalidate");
   assert.notEqual(base, key({ config: { ...config, trainMinFreshTokens: 7000 } }), "selection policy must invalidate");
