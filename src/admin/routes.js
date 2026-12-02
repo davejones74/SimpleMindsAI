@@ -199,6 +199,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       pythonStorePath: w.pythonStorePath ?? pythonStorePath,
       runs: w.services.registry.listRuns(),
       jobs: activeJobs,
+      runLock: w.services.registry.runLockInfo?.() ?? null,
       changeSeq: changeFeed?.currentSeq?.() ?? 0,
     });
     if (!refresh && pipelineCache.key === key && Date.now() - pipelineCache.at < 15_000) {

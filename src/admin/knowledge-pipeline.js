@@ -136,6 +136,7 @@ export function readinessCacheKey({
   pythonStorePath = config.pythonStore ?? null,
   runs = [],
   jobs = [],
+  runLock = null,
   changeSeq = 0,
   snapshotCache = defaultSnapshotFingerprintCache,
 } = {}) {
@@ -165,8 +166,11 @@ export function readinessCacheKey({
     curatorMaxUnitsPerSource: config.curatorMaxUnitsPerSource,
     trainRequireProseQuality: config.trainRequireProseQuality,
     trainRequireMissionFocus: config.trainRequireMissionFocus,
-    trainRequireProseQuality: config.trainRequireProseQuality,
-    trainRequireMissionFocus: config.trainRequireMissionFocus,
+    trainMinUniqueTokens: config.trainMinUniqueTokens,
+    trainMinSteps: config.trainMinSteps,
+    trainTargetEpochs: config.trainTargetEpochs,
+    trainMaxSteps: config.trainMaxSteps,
+    trainMinEligible: config.jobs?.training?.minEligible ?? 1,
     evalDatasetId: config.evalDatasetId,
     broadEvalDatasetId: config.broadEvalDatasetId,
     promoteBroadEvalSet: config.promoteBroadEvalSet,
@@ -188,6 +192,7 @@ export function readinessCacheKey({
     pointers: pointerState,
     runs: runState,
     jobs: jobState,
+    runLock: runLock ? { held: runLock.held === true, ownerAlive: runLock.ownerAlive === true, runId: runLock.runId ?? null } : null,
     changeSeq,
   });
 }
@@ -228,6 +233,7 @@ export async function buildKnowledgePipeline({
   const learning = supervisor?.activeJobOfKind?.("learning") ?? null;
   const training = supervisor?.activeJobOfKind?.("training") ?? null;
   const review = supervisor?.activeJobOfKind?.("review") ?? null;
+  const runLock = typeof registry?.runLockInfo === "function" ? registry.runLockInfo() : null;
   const now = Date.now();
 
   // Lifecycle prefers unexposed rows when prospective validation is required;
@@ -404,20 +410,40 @@ export async function buildKnowledgePipeline({
   const requiredFreshTokens = Number(config.trainMinFreshTokens) || 0;
   const validationBlocks = bank?.manifest?.selectedBlocks ?? null;
   const requiredValidationBlocks = Number(config.trainValBlocks) || 0;
-  const validationReady = !config.validationBank?.enabled || (validationBlocks !== null && validationBlocks >= requiredValidationBlocks);
-  const ready = measured.authoritative && freshTokens >= requiredFreshTokens && validationReady;
+  const validationBankReady = !config.validationBank?.enabled
+    || (bank?.rows?.length > 0 && validationBlocks !== null && validationBlocks >= requiredValidationBlocks);
+  const validationBankEvalOverlap = Boolean(evalGuard && bank?.rows?.some((row) => evalGuard.contains(row)));
+  const evalReady = !config.evalDatasetId || Boolean(evalGuard);
+  const validationReady = validationBankReady && !validationBankEvalOverlap;
+  const minEligible = Number(config.jobs?.training?.minEligible ?? 1);
+  const minEligibleReady = Number(stats.trainable ?? 0) >= minEligible;
+  const trainingActive = Boolean(training);
+  const runLockActive = Boolean(runLock?.held && runLock.ownerAlive);
+  const freshSourceIds = new Set(rows
+    .filter((row) => freshIds.includes(row.articleId))
+    .map((row) => row.sourceId ?? row.articleId));
+  const requiredDistinctSources = Number(config.trainMinDistinctSources) || 0;
+  const sourceDiversityReady = requiredDistinctSources <= 0 || freshSourceIds.size >= requiredDistinctSources;
+  const minimumTokens = Number(config.trainMinUniqueTokens) || 0;
+  const minimumTokensReady = minimumTokens <= 0 || freshTokens + replayTokens >= minimumTokens;
+  const blockers = [];
+  if (!measured.authoritative) blockers.push({ code: "tokenizer", message: measured.reason });
+  if (trainingActive) blockers.push({ code: "training-active", message: "a training job is already active" });
+  if (runLockActive) blockers.push({ code: "training-lock", message: `RUN.lock held by ${runLock?.host ?? "another process"}${runLock?.runId ? ` (run ${runLock.runId})` : ""}` });
+  if (!minEligibleReady) blockers.push({ code: "eligible-material", message: `${stats.trainable ?? 0}/${minEligible} trainable article(s)` });
+  if (!evalReady) blockers.push({ code: "eval-set", message: "configured evaluation set could not be loaded" });
+  if (!validationBankReady) blockers.push({ code: "validation-bank", message: `validation bank ${validationBlocks ?? 0}/${requiredValidationBlocks} block(s)` });
+  if (validationBankEvalOverlap) blockers.push({ code: "validation-bank-eval-overlap", message: "validation bank overlaps the frozen evaluation set" });
+  if (!sourceDiversityReady) blockers.push({ code: "source-diversity", message: `${freshSourceIds.size}/${requiredDistinctSources} distinct source(s)` });
+  if (freshTokens < requiredFreshTokens) blockers.push({ code: "fresh-tokens", message: `${freshTokens}/${requiredFreshTokens} fresh token(s)` });
+  if (!minimumTokensReady) blockers.push({ code: "training-tokens", message: `${freshTokens + replayTokens}/${minimumTokens} training token(s)` });
+  const missingFreshTokens = Math.max(0, requiredFreshTokens - freshTokens);
   const trainingFreshTokens = training?.status === "waiting" && Number.isFinite(Number(training.meta?.tokens))
     ? Number(training.meta.tokens)
     : null;
   const trainingPreflightMissing = trainingFreshTokens == null ? null : Math.max(0, requiredFreshTokens - trainingFreshTokens);
-  const missingFreshTokens = Math.max(0, requiredFreshTokens - freshTokens);
-  const limitingCondition = !measured.authoritative
-    ? "tokenizer"
-    : !validationReady
-      ? "validation-bank"
-      : missingFreshTokens > 0
-        ? "fresh-tokens"
-        : "ready";
+  const ready = blockers.length === 0;
+  const limitingCondition = blockers[0]?.code ?? "ready";
 
   const byStatus = stats.byStatus ?? {};
   const awaitingReview = (byStatus.INGESTED ?? 0) + (byStatus.PENDING_REVIEW ?? 0) + (byStatus.UNRESOLVED ?? 0);
@@ -545,6 +571,15 @@ export async function buildKnowledgePipeline({
       lastSnapshot: snapshotInfo,
       requiredFreshTokens,
       missingFreshTokens,
+      freshDistinctSources: freshSourceIds.size,
+      requiredDistinctSources,
+      minimumTrainingTokens: minimumTokens,
+      minimumTokensReady,
+      minEligible,
+      minEligibleReady,
+      trainingActive,
+      runLock: runLock ? { held: runLock.held === true, ownerAlive: runLock.ownerAlive === true, runId: runLock.runId ?? null } : null,
+      blockingReasons: blockers,
       trainingPreflightTokens: trainingFreshTokens,
       trainingPreflightMissingTokens: trainingPreflightMissing,
       replayArticles: replayArticleIds.length,

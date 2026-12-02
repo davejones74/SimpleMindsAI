@@ -402,11 +402,12 @@ function renderDashboard() {
   const r = p?.readiness ?? null;
   const f = p?.funnel ?? null;
   const integrity = p?.integrity;
+  const blocking = r?.blockingReasons?.[0]?.message ?? null;
   const limiting = r?.limitingCondition === "fresh-tokens"
     ? `Waiting for ${fmt(r.missingFreshTokens)} additional fresh trainable tokens.`
     : r?.limitingCondition === "validation-bank"
       ? "Waiting for the validation bank to satisfy the required block count."
-      : r?.ready ? "Ready for training." : "Pipeline readiness unavailable.";
+      : r?.ready ? "Ready for training." : blocking ?? "Pipeline readiness unavailable.";
   main.innerHTML = `
     <h2 class="section-title">Knowledge pipeline <span class="sm">${versionScope()}</span></h2>
     <div class="grid">

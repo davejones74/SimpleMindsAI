@@ -122,6 +122,49 @@ test("readiness uses current selector supply and reports an abandoned snapshot s
   );
 });
 
+test("readiness refuses gate conditions that the lifecycle also refuses", async () => {
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "same-source", contentHash: "h1", consumedAt: null },
+    { articleId: "a2", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a2", sourceDomain: "example.org", fetchedContentHash: "same-source", contentHash: "h2", consumedAt: null },
+  ];
+  const base = {
+    config: { ...config, trainMinFreshTokens: 100 },
+    tokenizerPath: "fake-tokenizer",
+    measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    pythonStorePath: "/tmp/none",
+  };
+  const build = (overrides = {}) => buildKnowledgePipeline({
+    store: (() => { const s = fakeStore(articles); s.listContributions = () => []; return s; })(),
+    registry: { listRuns: () => [] },
+    ...base,
+    ...overrides,
+  });
+
+  const sourceLimited = await build({ config: { ...base.config, trainMinDistinctSources: 2 } });
+  assert.equal(sourceLimited.readiness.ready, false);
+  assert.equal(sourceLimited.readiness.limitingCondition, "source-diversity");
+
+  const tokenLimited = await build({ config: { ...base.config, trainMinUniqueTokens: 1000 } });
+  assert.equal(tokenLimited.readiness.ready, false);
+  assert.equal(tokenLimited.readiness.limitingCondition, "training-tokens");
+
+  const active = await build({
+    supervisor: { activeJobOfKind: (kind) => kind === "training" ? { jobId: "job-training" } : null },
+  });
+  assert.equal(active.readiness.ready, false);
+  assert.equal(active.readiness.limitingCondition, "training-active");
+
+  const locked = await build({
+    registry: { listRuns: () => [], runLockInfo: () => ({ held: true, ownerAlive: true, runId: "run-lock" }) },
+  });
+  assert.equal(locked.readiness.ready, false);
+  assert.equal(locked.readiness.limitingCondition, "training-lock");
+
+  const bankMissing = await build({ config: { ...base.config, validationBank: { enabled: true } } });
+  assert.equal(bankMissing.readiness.ready, false);
+  assert.equal(bankMissing.readiness.limitingCondition, "validation-bank");
+});
+
 test("snapshot status distinguishes historical and current snapshots", async () => {
   const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-status-snapshots-"));
   const snapshot = path.join(snapshotsDir, "dataset-20260101-1-deadbeef.jsonl");
@@ -203,6 +246,7 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
   assert.notEqual(base, key({ jobs: [{ ...baseArgs.jobs[0], status: "completed" }] }), "job status must invalidate");
   assert.notEqual(base, key({ config: { ...config, trainMinFreshTokens: 7000 } }), "selection policy must invalidate");
   assert.notEqual(base, key({ changeSeq: 2 }), "change feed sequence must invalidate");
+  assert.notEqual(base, key({ runLock: { held: true, ownerAlive: true, runId: "run-lock" } }), "RUN.lock state must invalidate");
 });
 
 test("run membership and article history retain rejected-run provenance", () => {
