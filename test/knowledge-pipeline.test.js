@@ -299,8 +299,7 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
     evaluationDir: null,
     pythonStorePath: null,
     runs: [{ runId: "run-1", status: "running", datasetFile: snapshot }],
-    jobs: [{ jobId: "job-1", kind: "training", status: "running", updatedAt: "2026-01-01T00:00:00Z" }],
-    changeSeq: 1,
+    jobs: [{ jobId: "job-1", kind: "training", status: "running", meta: { tokens: 100 } }],
     snapshotCache,
   };
   const key = (overrides = {}) => readinessCacheKey({ ...baseArgs, ...overrides });
@@ -326,7 +325,7 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
   assert.notEqual(base, key({ config: { ...config, trainMinFreshTokens: 7000 } }), "selection policy must invalidate");
   assert.notEqual(base, key({ config: { ...config, trainSeqLen: 256 } }), "packing sequence length must invalidate");
   assert.notEqual(base, key({ config: { ...config, trainMinSteps: 10 } }), "training-step policy must invalidate");
-  assert.notEqual(base, key({ changeSeq: 2 }), "change feed sequence must invalidate");
+  assert.notEqual(base, key({ store: { getStats: () => ({ totalArticles: 2, trainable: 1 }) } }), "article state must invalidate");
   assert.notEqual(base, key({ runLock: { held: true, ownerAlive: true, runId: "run-lock" } }), "RUN.lock state must invalidate");
 });
 

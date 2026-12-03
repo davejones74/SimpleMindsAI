@@ -139,7 +139,6 @@ export function readinessCacheKey({
   runs = [],
   jobs = [],
   runLock = null,
-  changeSeq = 0,
   snapshotCache = defaultSnapshotFingerprintCache,
 } = {}) {
   const stats = store?.getStats?.() ?? null;
@@ -182,7 +181,9 @@ export function readinessCacheKey({
     validationBank: config.validationBank,
   };
   const runState = (runs ?? []).map((run) => `${run.runId}:${run.status}:${run.datasetFile ?? ""}`).join("|");
-  const jobState = (jobs ?? []).map((job) => `${job.jobId}:${job.kind}:${job.status}:${job.updatedAt ?? ""}`).join("|");
+  // Job logs/progress are not readiness inputs. Include only stable job identity
+  // and state; training preflight tokens are included when they exist.
+  const jobState = (jobs ?? []).map((job) => `${job.jobId}:${job.kind}:${job.status}:${job.kind === "training" ? (job.meta?.tokens ?? "") : ""}`).join("|");
   const pointerState = pythonStorePath
     ? `${fileFingerprint(path.join(pythonStorePath, "active.json"))}:${fileFingerprint(path.join(pythonStorePath, "working.json"))}`
     : null;
@@ -197,7 +198,6 @@ export function readinessCacheKey({
     runs: runState,
     jobs: jobState,
     runLock: runLock ? { held: runLock.held === true, ownerAlive: runLock.ownerAlive === true, runId: runLock.runId ?? null } : null,
-    changeSeq,
   });
 }
 
