@@ -6,8 +6,23 @@ import path from "node:path";
 
 import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey, createSnapshotFingerprintCache } from "../src/admin/knowledge-pipeline.js";
 import { collectRowsFromArticles } from "../src/dataset/snapshot.js";
+import { preflightPackedRows } from "../src/training/packed-preflight.js";
 
 const prose = "This is a complete sentence about a coherent subject. It contains a clear subject and predicate, and it ends with punctuation. The paragraph develops one idea before moving to the next. A second short paragraph completes the prose sample with enough words to satisfy the substantive-text rule. ".repeat(3);
+
+const fakePackedPreflight = async ({ rows = [] } = {}) => {
+  const training = rows.filter((row) => (row.corpusRole ?? "train") !== "validation");
+  const validation = rows.filter((row) => row.corpusRole === "validation");
+  const fresh = training.filter((row) => row.corpusRole !== "replay");
+  return {
+    ok: true,
+    trainBlockCount: Math.max(1, Math.floor((training.length * 80) / 128)),
+    trainTokensSeen: training.length * 80,
+    freshTokensSeen: fresh.length * 80,
+    replayTokensSeen: (training.length - fresh.length) * 80,
+    validationBlockCount: validation.length,
+  };
+};
 
 function fakeStore(articles) {
   const statuses = { INGESTED: 0, PENDING_REVIEW: 0, REVIEWED: 0, REJECTED: 0, RETIRED: 0, UNRESOLVED: 0, QUARANTINED: 0 };
@@ -54,6 +69,7 @@ test("pipeline readiness uses the same selector path and reports authoritative q
     config,
     tokenizerPath: "fake-tokenizer",
     measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
     pythonStorePath: "/tmp/none",
   });
   assert.equal(out.queues.collected, 3);
@@ -86,6 +102,7 @@ test("readiness uses current selector supply and reports an abandoned snapshot s
     config,
     tokenizerPath: "fake-tokenizer",
     measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
     snapshotsDir,
     pythonStorePath: "/tmp/none",
   });
@@ -131,6 +148,7 @@ test("readiness refuses gate conditions that the lifecycle also refuses", async 
     config: { ...config, trainMinFreshTokens: 100 },
     tokenizerPath: "fake-tokenizer",
     measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
     pythonStorePath: "/tmp/none",
   };
   const build = (overrides = {}) => buildKnowledgePipeline({
@@ -165,6 +183,66 @@ test("readiness refuses gate conditions that the lifecycle also refuses", async 
   assert.equal(bankMissing.readiness.limitingCondition, "validation-bank");
 });
 
+test("readiness enforces TRAIN_MIN_STEPS and packed-block eligibility", async () => {
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "s1", contentHash: "h1", consumedAt: null },
+    { articleId: "a2", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a2", sourceDomain: "example.org", fetchedContentHash: "s2", contentHash: "h2", consumedAt: null },
+  ];
+  const baseConfig = { ...config, trainMinFreshTokens: 100, trainTargetEpochs: 1, trainMaxSteps: 400, trainMicroBatch: 2, trainGradAccum: 2, trainSeqLen: 128 };
+  const build = (overrides = {}) => buildKnowledgePipeline({
+    store: (() => { const s = fakeStore(articles); s.listContributions = () => []; return s; })(),
+    registry: { listRuns: () => [] },
+    config: baseConfig,
+    tokenizerPath: "fake-tokenizer",
+    measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
+    pythonStorePath: "/tmp/none",
+    ...overrides,
+  });
+  const zero = await build();
+  assert.equal(zero.readiness.ready, true);
+  assert.equal(zero.readiness.trainingMinSteps, 0);
+  assert.equal(zero.readiness.trainingStepsReady, true);
+
+  const below = await build({ config: { ...baseConfig, trainMinSteps: 10 } });
+  assert.equal(below.readiness.ready, false);
+  assert.equal(below.readiness.limitingCondition, "training-steps");
+  assert.equal(below.readiness.trainingStepsReady, false);
+
+  const noBlock = await build({
+    packedPreflight: async () => ({ ok: true, freshTokensSeen: 160, trainTokensSeen: 160, trainBlockCount: 0, validationBlockCount: 0 }),
+  });
+  assert.equal(noBlock.readiness.ready, false);
+  assert.equal(noBlock.readiness.limitingCondition, "packed-corpus");
+});
+
+test("packed preflight invokes the same corpus-info path as the trainer", async () => {
+  let observed = null;
+  const result = await preflightPackedRows({
+    rows: [
+      { articleId: "a1", text: prose, contentHash: "h1", corpusRole: "train" },
+      { articleId: "a2", text: prose, contentHash: "h2", corpusRole: "validation" },
+    ],
+    parentVersion: "v939",
+    pythonStorePath: "/tmp/none",
+    seqLen: 128,
+    valBlocks: 32,
+    validationPolicy: "document-source-disjoint",
+    run: async (args, opts) => {
+      observed = { args, opts };
+      return { ok: true, trainBlockCount: 2, trainTokensSeen: 160, freshTokensSeen: 80, validationBlockCount: 1 };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(observed.args[0], "corpus-info");
+  assert.ok(observed.args.includes("--parent"));
+  assert.ok(observed.args.includes("--corpus"));
+  assert.ok(observed.args.includes("--seq-len"));
+  assert.ok(observed.args.includes("--val-blocks"));
+  assert.ok(observed.args.includes("--validation-policy"));
+  assert.equal(observed.opts.store, "/tmp/none");
+});
+
 test("snapshot status distinguishes historical and current snapshots", async () => {
   const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-status-snapshots-"));
   const snapshot = path.join(snapshotsDir, "dataset-20260101-1-deadbeef.jsonl");
@@ -180,6 +258,7 @@ test("snapshot status distinguishes historical and current snapshots", async () 
     config,
     tokenizerPath: "fake-tokenizer",
     measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
     snapshotsDir,
     pythonStorePath: "/tmp/none",
   };
@@ -245,6 +324,8 @@ test("readiness cache key includes selector, snapshot, validation-bank and run s
   assert.notEqual(base, key({ runs: [{ ...baseArgs.runs[0], status: "completed" }] }), "run status must invalidate");
   assert.notEqual(base, key({ jobs: [{ ...baseArgs.jobs[0], status: "completed" }] }), "job status must invalidate");
   assert.notEqual(base, key({ config: { ...config, trainMinFreshTokens: 7000 } }), "selection policy must invalidate");
+  assert.notEqual(base, key({ config: { ...config, trainSeqLen: 256 } }), "packing sequence length must invalidate");
+  assert.notEqual(base, key({ config: { ...config, trainMinSteps: 10 } }), "training-step policy must invalidate");
   assert.notEqual(base, key({ changeSeq: 2 }), "change feed sequence must invalidate");
   assert.notEqual(base, key({ runLock: { held: true, ownerAlive: true, runId: "run-lock" } }), "RUN.lock state must invalidate");
 });
@@ -279,6 +360,7 @@ test("strict observation readiness excludes attempted rows and deduplicates with
     config: { ...config, trainMinFreshTokens: 1 },
     tokenizerPath: "fake-tokenizer",
     measure: async (rows) => ({ documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 }),
+    packedPreflight: fakePackedPreflight,
     pythonStorePath: "/tmp/none",
     strictFreshOnly: true,
   });

@@ -9,6 +9,8 @@ import { measureDocuments } from "../training/tokenizer-measurement.js";
 import { loadEvaluationSet, makeEvalGuard } from "../dataset/evaluation-set.js";
 import { historicallyExposedArticleIds } from "../training/exposure.js";
 import { replayShareWithinTolerance, selectReplayWithinBudget } from "../training/replay-budget.js";
+import { computeTrainingBudget } from "../training/budget.js";
+import { preflightPackedRows } from "../training/packed-preflight.js";
 
 const SCHEMA = "sma/knowledge-pipeline@1";
 const SELECTION_VERSION = "training-selection-v2";
@@ -170,6 +172,8 @@ export function readinessCacheKey({
     trainMinSteps: config.trainMinSteps,
     trainTargetEpochs: config.trainTargetEpochs,
     trainMaxSteps: config.trainMaxSteps,
+    trainSeqLen: config.trainSeqLen,
+    trainDocumentBoundary: config.trainDocumentBoundary,
     trainMinEligible: config.jobs?.training?.minEligible ?? 1,
     evalDatasetId: config.evalDatasetId,
     broadEvalDatasetId: config.broadEvalDatasetId,
@@ -213,6 +217,7 @@ export async function buildKnowledgePipeline({
   pythonStorePath = null,
   tokenizerPath = null,
   measure = measureDocuments,
+  packedPreflight = preflightPackedRows,
   snapshotsDir = null,
   strictFreshOnly = false,
 } = {}) {
@@ -344,11 +349,33 @@ export async function buildKnowledgePipeline({
   const keptIds = new Set(capped.kept.map((row) => row.articleId));
   const freshRows = capped.kept.filter((row) => row.corpusRole !== "replay");
   const replayRows = capped.kept.filter((row) => row.corpusRole === "replay");
+  const packedRows = [...capped.kept, ...(bank?.rows ?? [])];
+  const pythonStoreRoot = pythonStorePath ?? config.pythonStore ?? null;
+  const packed = await packedPreflight({
+    rows: packedRows,
+    pythonStorePath: pythonStoreRoot,
+    parentVersion: trainingParentVersion(pythonStoreRoot),
+    seqLen: config.trainSeqLen,
+    valBlocks: config.trainValBlocks,
+    validationPolicy: config.trainValidationPolicy,
+    requireProspective: config.trainValidationRequireProspective,
+  });
+  const packedOk = Boolean(packed?.ok);
+  const packedFreshTokens = packedOk && Number.isFinite(Number(packed.freshTokensSeen))
+    ? Number(packed.freshTokensSeen) : null;
+  const packedTrainTokens = packedOk && Number.isFinite(Number(packed.trainTokensSeen))
+    ? Number(packed.trainTokensSeen) : null;
+  const packedReplayTokens = packedOk && Number.isFinite(Number(packed.replayTokensSeen))
+    ? Number(packed.replayTokensSeen) : null;
+  const packedValidationBlocks = packedOk && Number.isFinite(Number(packed.validationBlockCount))
+    ? Number(packed.validationBlockCount) : null;
+  const packedTrainBlockCount = packedOk && Number.isFinite(Number(packed.trainBlockCount))
+    ? Number(packed.trainBlockCount) : null;
   const freshPublisherIds = [...new Set(freshRows.map((row) => row.publisherId).filter(Boolean))].sort();
   const freshSubjectIds = [...new Set(freshRows.map((row) => row.domain).filter(Boolean))].sort();
   const tokenFor = (row) => measured.authoritative ? Number(row.measuredTokens ?? 0) : Math.ceil(String(row.text ?? "").length / 4);
-  let freshTokens = freshRows.reduce((n, row) => n + tokenFor(row), 0);
-  let replayTokens = replayRows.reduce((n, row) => n + tokenFor(row), 0);
+  let freshTokens = packedFreshTokens ?? freshRows.reduce((n, row) => n + tokenFor(row), 0);
+  let replayTokens = packedReplayTokens ?? replayRows.reduce((n, row) => n + tokenFor(row), 0);
   let freshArticleIds = freshRows.map((row) => row.articleId);
   let replayArticleIds = replayRows.map((row) => row.articleId);
   const selectorFreshArticleIds = [...freshArticleIds];
@@ -408,7 +435,7 @@ export async function buildKnowledgePipeline({
     reason: snapshotReason,
   } : null;
   const requiredFreshTokens = Number(config.trainMinFreshTokens) || 0;
-  const validationBlocks = bank?.manifest?.selectedBlocks ?? null;
+  const validationBlocks = packedValidationBlocks ?? bank?.manifest?.selectedBlocks ?? null;
   const requiredValidationBlocks = Number(config.trainValBlocks) || 0;
   const validationBankReady = !config.validationBank?.enabled
     || (bank?.rows?.length > 0 && validationBlocks !== null && validationBlocks >= requiredValidationBlocks);
@@ -425,9 +452,32 @@ export async function buildKnowledgePipeline({
   const requiredDistinctSources = Number(config.trainMinDistinctSources) || 0;
   const sourceDiversityReady = requiredDistinctSources <= 0 || freshSourceIds.size >= requiredDistinctSources;
   const minimumTokens = Number(config.trainMinUniqueTokens) || 0;
-  const minimumTokensReady = minimumTokens <= 0 || freshTokens + replayTokens >= minimumTokens;
+  const trainingTokens = freshTokens + replayTokens;
+  const minimumTokensReady = minimumTokens <= 0 || trainingTokens >= minimumTokens;
+  const trainMinSteps = Number(config.trainMinSteps) || 0;
+  let trainingBudget = null;
+  if (packedOk && Number.isInteger(packedTrainBlockCount) && packedTrainBlockCount > 0) {
+    try {
+      trainingBudget = computeTrainingBudget({
+        trainBlockCount: packedTrainBlockCount,
+        targetEpochs: config.trainTargetEpochs,
+        maxSteps: config.trainMaxSteps,
+        microBatch: config.trainMicroBatch,
+        gradAccum: config.trainGradAccum,
+        minSteps: trainMinSteps,
+        seqLen: config.trainSeqLen,
+      });
+    } catch (err) {
+      trainingBudget = { error: err.message, meetsMinimum: false };
+    }
+  }
+  const trainingStepsReady = trainMinSteps <= 0 || Boolean(trainingBudget?.meetsMinimum);
   const blockers = [];
   if (!measured.authoritative) blockers.push({ code: "tokenizer", message: measured.reason });
+  if (!packedOk) blockers.push({ code: "packed-preflight", message: packed?.error ?? packed?.code ?? "packed trainer preflight failed" });
+  if (packedOk && (!Number.isInteger(packedTrainBlockCount) || packedTrainBlockCount <= 0)) {
+    blockers.push({ code: "packed-corpus", message: "training corpus does not form one packed block" });
+  }
   if (trainingActive) blockers.push({ code: "training-active", message: "a training job is already active" });
   if (runLockActive) blockers.push({ code: "training-lock", message: `RUN.lock held by ${runLock?.host ?? "another process"}${runLock?.runId ? ` (run ${runLock.runId})` : ""}` });
   if (!minEligibleReady) blockers.push({ code: "eligible-material", message: `${stats.trainable ?? 0}/${minEligible} trainable article(s)` });
@@ -436,7 +486,8 @@ export async function buildKnowledgePipeline({
   if (validationBankEvalOverlap) blockers.push({ code: "validation-bank-eval-overlap", message: "validation bank overlaps the frozen evaluation set" });
   if (!sourceDiversityReady) blockers.push({ code: "source-diversity", message: `${freshSourceIds.size}/${requiredDistinctSources} distinct source(s)` });
   if (freshTokens < requiredFreshTokens) blockers.push({ code: "fresh-tokens", message: `${freshTokens}/${requiredFreshTokens} fresh token(s)` });
-  if (!minimumTokensReady) blockers.push({ code: "training-tokens", message: `${freshTokens + replayTokens}/${minimumTokens} training token(s)` });
+  if (!minimumTokensReady) blockers.push({ code: "training-tokens", message: `${trainingTokens}/${minimumTokens} training token(s)` });
+  if (!trainingStepsReady) blockers.push({ code: "training-steps", message: trainMinSteps <= 0 ? "training step preflight unavailable" : (trainingBudget?.minimumReason ?? `planned steps do not meet TRAIN_MIN_STEPS=${trainMinSteps}`) });
   const missingFreshTokens = Math.max(0, requiredFreshTokens - freshTokens);
   const trainingFreshTokens = training?.status === "waiting" && Number.isFinite(Number(training.meta?.tokens))
     ? Number(training.meta.tokens)
@@ -575,6 +626,19 @@ export async function buildKnowledgePipeline({
       requiredDistinctSources,
       minimumTrainingTokens: minimumTokens,
       minimumTokensReady,
+      packedPreflight: packed ? {
+        ok: packedOk,
+        code: packed.code ?? null,
+        error: packed.error ?? null,
+        trainBlockCount: packedTrainBlockCount,
+        trainTokensSeen: packedTrainTokens,
+        freshTokensSeen: packedFreshTokens,
+        replayTokensSeen: packedReplayTokens,
+        validationBlockCount: packedValidationBlocks,
+      } : null,
+      trainingMinSteps: trainMinSteps,
+      trainingBudget,
+      trainingStepsReady,
       minEligible,
       minEligibleReady,
       trainingActive,
@@ -650,6 +714,16 @@ async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, to
 function readPointer(storeRoot, file) {
   if (!storeRoot) return null;
   try { return JSON.parse(readFileSync(path.join(storeRoot, file), "utf8")); } catch { return null; }
+}
+
+function trainingParentVersion(storeRoot) {
+  if (!storeRoot) return null;
+  for (const name of ["working.json", "active.json"]) {
+    const pointer = readPointer(storeRoot, name);
+    const version = pointer?.version;
+    if (version && existsSync(path.join(storeRoot, version, "COMMITTED"))) return version;
+  }
+  return null;
 }
 
 /** Exact immutable-ish run membership from the contribution ledger/snapshot. */
