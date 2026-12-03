@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import express from "express";
@@ -14,11 +14,12 @@ import { Frontier } from "../src/frontier.js";
 const tmp = () => mkdtempSync(path.join(tmpdir(), "sma-readiness-route-"));
 
 async function harness(readiness = {}) {
-  const store = await ArticleStore.open(tmp());
-  const registry = await RegistryStore.open(tmp());
-  const governance = await GovernanceStore.open(tmp());
+  const dirs = [tmp(), tmp(), tmp(), tmp()];
+  const store = await ArticleStore.open(dirs[0]);
+  const registry = await RegistryStore.open(dirs[1]);
+  const governance = await GovernanceStore.open(dirs[2]);
   const changeFeed = new ChangeFeed();
-  const frontier = new Frontier({ dir: tmp() });
+  const frontier = new Frontier({ dir: dirs[3] });
   await frontier.init();
   const app = express();
   app.use(express.json());
@@ -49,6 +50,7 @@ async function harness(readiness = {}) {
       await store.close();
       await registry.close();
       await governance.close();
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
     },
   };
 }

@@ -384,26 +384,30 @@ test("readiness propagates one signal to measurement and packed preflight", asyn
   const controller = new AbortController();
   let measuredSignal = null;
   let packedSignal = null;
-  const out = await buildKnowledgePipeline({
-    store,
-    registry: { listRuns: () => [] },
-    config,
-    tokenizerPath: "fake-tokenizer",
-    snapshotsDir,
-    pythonStorePath: "/tmp/none",
-    signal: controller.signal,
-    measure: async (rows, opts) => {
-      measuredSignal = opts.signal;
-      return { documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 };
-    },
-    packedPreflight: async ({ signal }) => {
-      packedSignal = signal;
-      return fakePackedPreflight({ rows: [{ corpusRole: "train" }] });
-    },
-  });
-  assert.equal(out.readiness.freshTokens, 80);
-  assert.equal(measuredSignal, controller.signal);
-  assert.equal(packedSignal, controller.signal);
+  try {
+    const out = await buildKnowledgePipeline({
+      store,
+      registry: { listRuns: () => [] },
+      config,
+      tokenizerPath: "fake-tokenizer",
+      snapshotsDir,
+      pythonStorePath: "/tmp/none",
+      signal: controller.signal,
+      measure: async (rows, opts) => {
+        measuredSignal = opts.signal;
+        return { documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 };
+      },
+      packedPreflight: async ({ signal }) => {
+        packedSignal = signal;
+        return fakePackedPreflight({ rows: [{ corpusRole: "train" }] });
+      },
+    });
+    assert.equal(out.readiness.freshTokens, 80);
+    assert.equal(measuredSignal, controller.signal);
+    assert.equal(packedSignal, controller.signal);
+  } finally {
+    rmSync(snapshotsDir, { recursive: true, force: true });
+  }
 });
 
 test("packed preflight forwards its signal and cleans the temporary corpus", async () => {
