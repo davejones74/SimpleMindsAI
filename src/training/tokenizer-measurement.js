@@ -4,6 +4,7 @@ import path from "node:path";
 import { config } from "../config.js";
 import { PYTHON_DIR, resolvePythonBin } from "../brain/python-cli.js";
 import { validationAvailability } from "./validation-status.js";
+import { abortError } from "../jobs/cancel.js";
 
 /**
  * Real tokenizer measurement for corpus/validation observability.
@@ -14,9 +15,10 @@ import { validationAvailability } from "./validation-status.js";
  * form a single 128-token block. This wrapper asks the model-free Python
  * measurement module for authoritative counts.
  */
-function runMeasure({ bin, cwd, timeoutMs, signal, payload }) {
+export function runMeasure({ bin, cwd, timeoutMs, signal, payload, spawnFn = spawn }) {
+  if (signal?.aborted) return Promise.reject(abortError("tokenizer measurement aborted"));
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, ["-m", "sma.measure", "--tokenizer", payload.tokenizerPath, "--seq-len", String(payload.seqLen)], {
+    const child = spawnFn(bin, ["-m", "sma.measure", "--tokenizer", payload.tokenizerPath, "--seq-len", String(payload.seqLen)], {
       cwd,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
@@ -33,7 +35,7 @@ function runMeasure({ bin, cwd, timeoutMs, signal, payload }) {
     };
     const onAbort = () => {
       try { child.kill("SIGTERM"); } catch { /* already gone */ }
-      finish(reject, new Error("tokenizer measurement aborted"));
+      finish(reject, abortError("tokenizer measurement aborted"));
     };
     const timer = setTimeout(() => {
       try { child.kill("SIGTERM"); } catch { /* already gone */ }
