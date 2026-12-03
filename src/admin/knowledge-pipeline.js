@@ -11,6 +11,7 @@ import { historicallyExposedArticleIds } from "../training/exposure.js";
 import { replayShareWithinTolerance, selectReplayWithinBudget } from "../training/replay-budget.js";
 import { computeTrainingBudget } from "../training/budget.js";
 import { preflightPackedRows } from "../training/packed-preflight.js";
+import { isAbort, throwIfAborted } from "../jobs/cancel.js";
 
 const SCHEMA = "sma/knowledge-pipeline@1";
 const SELECTION_VERSION = "training-selection-v2";
@@ -220,7 +221,9 @@ export async function buildKnowledgePipeline({
   packedPreflight = preflightPackedRows,
   snapshotsDir = null,
   strictFreshOnly = false,
+  signal = null,
 } = {}) {
+  throwIfAborted(signal);
   if (!store?.getStats) throw new Error("buildKnowledgePipeline requires the article store");
   const stats = store.getStats();
   const runs = registry?.listRuns?.() ?? [];
@@ -300,9 +303,11 @@ export async function buildKnowledgePipeline({
       const out = await measure(trainingRows.map((row) => ({ itemId: row.articleId, text: row.text })), {
         tokenizerPath: tokenizerPathResolved,
         seqLen: config.trainSeqLen,
+        signal,
       });
       measured = { authoritative: true, reason: null, documents: out.documents ?? [], totalTokens: out.totalTokens ?? 0 };
     } catch (err) {
+      if (signal?.aborted || isAbort(err)) throw err;
       measured = { authoritative: false, reason: err.message, documents: [] };
     }
   }
@@ -359,6 +364,7 @@ export async function buildKnowledgePipeline({
     valBlocks: config.trainValBlocks,
     validationPolicy: config.trainValidationPolicy,
     requireProspective: config.trainValidationRequireProspective,
+    signal,
   });
   const packedOk = Boolean(packed?.ok);
   const packedFreshTokens = packedOk && Number.isFinite(Number(packed.freshTokensSeen))
@@ -387,6 +393,7 @@ export async function buildKnowledgePipeline({
     tokenizerPath: tokenizerPathResolved,
     measure,
     seqLen: config.trainSeqLen,
+    signal,
   });
   // A snapshot is the last *training batch*, not the next batch. Once the run
   // that consumed it has completed, its fresh IDs are historical; an
@@ -676,8 +683,9 @@ export async function buildKnowledgePipeline({
   };
 }
 
-async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, tokenizerPath = null, measure = measureDocuments, seqLen = defaultConfig.trainSeqLen } = {}) {
+async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, tokenizerPath = null, measure = measureDocuments, seqLen = defaultConfig.trainSeqLen, signal = null } = {}) {
   try {
+    throwIfAborted(signal);
     const files = readdirSync(dir)
       .filter((name) => /^dataset-.*\.jsonl$/.test(name))
       .map((name) => ({ name, at: statSync(path.join(dir, name)).mtimeMs }))
@@ -693,7 +701,7 @@ async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, to
     let tokenById = new Map();
     let measured = false;
     if (tokenizerPath) {
-      const out = await measure([...freshRows, ...replayRows].map((row) => ({ itemId: row.articleId, text: row.text })), { tokenizerPath, seqLen });
+      const out = await measure([...freshRows, ...replayRows].map((row) => ({ itemId: row.articleId, text: row.text })), { tokenizerPath, seqLen, signal });
       tokenById = new Map((out.documents ?? []).map((row) => [row.itemId, Number(row.tokens) || 0]));
       measured = true;
     }
@@ -708,7 +716,10 @@ async function latestSnapshotSelection({ dir = defaultConfig.paths.snapshots, to
       replayTokens: replayRows.reduce((n, row) => n + tokensFor(row), 0),
       measured,
     };
-  } catch { return null; }
+  } catch (err) {
+    if (signal?.aborted || isAbort(err)) throw err;
+    return null;
+  }
 }
 
 function readPointer(storeRoot, file) {

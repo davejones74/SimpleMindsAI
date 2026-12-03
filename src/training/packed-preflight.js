@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runPython } from "../brain/python-cli.js";
+import { isAbort, throwIfAborted } from "../jobs/cancel.js";
 
 /**
  * Read-only packed-corpus preflight.
@@ -20,7 +21,9 @@ export async function preflightPackedRows({
   validationPolicy = "document-source-disjoint",
   requireProspective = false,
   run = runPython,
+  signal = null,
 } = {}) {
+  throwIfAborted(signal);
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, code: "NO_ELIGIBLE_MATERIAL", error: "no rows to pack" };
   }
@@ -46,8 +49,11 @@ export async function preflightPackedRows({
       "--validation-policy", String(validationPolicy),
     ];
     if (requireProspective) args.push("--require-prospective-validation");
-    return await run(args, { store: pythonStorePath ?? undefined });
+    const result = await run(args, { store: pythonStorePath ?? undefined, signal });
+    throwIfAborted(signal);
+    return result;
   } catch (err) {
+    if (signal?.aborted || isAbort(err)) throw err;
     return { ok: false, code: "PACKED_PREFLIGHT_FAILED", error: err.message };
   } finally {
     rmSync(dir, { recursive: true, force: true });

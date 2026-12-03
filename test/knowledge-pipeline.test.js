@@ -1,12 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey, createSnapshotFingerprintCache } from "../src/admin/knowledge-pipeline.js";
 import { collectRowsFromArticles } from "../src/dataset/snapshot.js";
 import { preflightPackedRows } from "../src/training/packed-preflight.js";
+import { runJsonProcess } from "../src/brain/python-cli.js";
 
 const prose = "This is a complete sentence about a coherent subject. It contains a clear subject and predicate, and it ends with punctuation. The paragraph develops one idea before moving to the next. A second short paragraph completes the prose sample with enough words to satisfy the substantive-text rule. ".repeat(3);
 
@@ -370,4 +371,109 @@ test("strict observation readiness excludes attempted rows and deduplicates with
   assert.equal(out.readiness.strictFresh.attemptedExcluded, 1);
   assert.equal(out.readiness.strictFresh.duplicateContentHashes, 1);
   assert.equal(out.readiness.freshArticles, 1);
+});
+
+
+test("readiness propagates one signal to measurement and packed preflight", async () => {
+  const articles = [
+    { articleId: "a1", text: prose, status: "REVIEWED", sourceUrl: "https://example.org/a1", sourceDomain: "example.org", fetchedContentHash: "s1", contentHash: "h1", consumedAt: null },
+  ];
+  const store = fakeStore(articles);
+  store.listContributions = () => [];
+  const snapshotsDir = mkdtempSync(path.join(tmpdir(), "sma-signal-snapshots-"));
+  const controller = new AbortController();
+  let measuredSignal = null;
+  let packedSignal = null;
+  const out = await buildKnowledgePipeline({
+    store,
+    registry: { listRuns: () => [] },
+    config,
+    tokenizerPath: "fake-tokenizer",
+    snapshotsDir,
+    pythonStorePath: "/tmp/none",
+    signal: controller.signal,
+    measure: async (rows, opts) => {
+      measuredSignal = opts.signal;
+      return { documents: rows.map((r) => ({ itemId: r.itemId, tokens: 80 })), totalTokens: rows.length * 80 };
+    },
+    packedPreflight: async ({ signal }) => {
+      packedSignal = signal;
+      return fakePackedPreflight({ rows: [{ corpusRole: "train" }] });
+    },
+  });
+  assert.equal(out.readiness.freshTokens, 80);
+  assert.equal(measuredSignal, controller.signal);
+  assert.equal(packedSignal, controller.signal);
+});
+
+test("packed preflight forwards its signal and cleans the temporary corpus", async () => {
+  const controller = new AbortController();
+  let corpusPath = null;
+  let observedSignal = null;
+  const result = await preflightPackedRows({
+    rows: [{ articleId: "a1", text: prose, contentHash: "h1", corpusRole: "train" }],
+    parentVersion: "v939",
+    pythonStorePath: "/tmp/none",
+    signal: controller.signal,
+    run: async (args, opts) => {
+      corpusPath = args[args.indexOf("--corpus") + 1];
+      observedSignal = opts.signal;
+      return { ok: true, trainBlockCount: 1, trainTokensSeen: 80, freshTokensSeen: 80, validationBlockCount: 0 };
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(observedSignal, controller.signal);
+  assert.ok(corpusPath);
+  assert.equal(existsSync(path.dirname(corpusPath)), false);
+});
+
+
+test("aborting packed preflight terminates its real process tree", { skip: process.platform === "win32" }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "sma-pack-abort-"));
+  const pidFile = path.join(dir, "pids.json");
+  const script = `
+    const { spawn } = require("node:child_process");
+    const fs = require("node:fs");
+    const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, child: grandchild.pid }));
+    setInterval(() => {}, 1000);
+  `;
+  const controller = new AbortController();
+  const waitUntil = async (predicate, timeoutMs = 3_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return true;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return false;
+  };
+  try {
+    const task = preflightPackedRows({
+      rows: [{ articleId: "a1", text: prose, contentHash: "h1", corpusRole: "train" }],
+      parentVersion: "v939",
+      signal: controller.signal,
+      run: (args, opts) => runJsonProcess({
+        bin: process.execPath,
+        args: ["-e", script],
+        env: process.env,
+        signal: opts.signal,
+      }),
+    });
+    assert.equal(await waitUntil(() => existsSync(pidFile)), true, "preflight child wrote its process-tree PIDs");
+    const pids = JSON.parse(readFileSync(pidFile, "utf8"));
+    controller.abort();
+    await assert.rejects(task, (err) => err?.name === "AbortError");
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    assert.equal(await waitUntil(() => !alive(pids.parent) && !alive(pids.child)), true,
+      "abort must terminate the packed-preflight child and its descendant");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

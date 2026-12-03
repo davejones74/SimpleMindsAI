@@ -31,6 +31,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const MAX_BLUEPRINT_BYTES = 50 * 1024 * 1024;
 
+// A readiness cache miss runs the model-free packed trainer preflight. The
+// measured production sample is about 5.6s; 30s leaves normal headroom while
+// keeping the admin request well below the Python runner default (300s).
+const READINESS_DEADLINE_MS = 30_000;
+const READINESS_CACHE_TTL_MS = 15_000;
+const READINESS_CACHE_MAX_ENTRIES = 16;
+
 /**
  * Admin portal backend — REST + SSE mounted onto the EXISTING server.
  *
@@ -46,7 +53,7 @@ const MAX_BLUEPRINT_BYTES = 50 * 1024 * 1024;
  * `x-sma-workspace` header). Inspection-only workspaces refuse every mutation
  * with 403 and never run seeding writes on read endpoints.
  */
-export function attachAdmin({ app, store, registry, governance, chat, conversations = null, changeFeed = defaultFeed, pythonStorePath = null, workspaces = [], supervisor = null, domainRegistry = null, frontier = null, blueprintPath = config.paths.blueprint, logger = console }) {
+export function attachAdmin({ app, store, registry, governance, chat, conversations = null, changeFeed = defaultFeed, pythonStorePath = null, workspaces = [], supervisor = null, domainRegistry = null, frontier = null, blueprintPath = config.paths.blueprint, logger = console, readiness = {} }) {
   const workspaceRegistry = createWorkspaceRegistry({
     store,
     registry,
@@ -180,7 +187,32 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
   }));
 
   // ------------------------------------------------------ knowledge pipeline
-  let pipelineCache = { at: 0, key: null, value: null };
+  const readinessBuild = readiness.build ?? buildKnowledgePipeline;
+  const readinessNow = readiness.now ?? Date.now;
+  const readinessDeadlineMs = readiness.deadlineMs ?? READINESS_DEADLINE_MS;
+  const readinessCacheTtlMs = readiness.cacheTtlMs ?? READINESS_CACHE_TTL_MS;
+  const readinessCacheMaxEntries = readiness.cacheMaxEntries ?? READINESS_CACHE_MAX_ENTRIES;
+  // Cache per readiness key. A readiness key includes the workspace and all
+  // selector/snapshot/validation/run/lock inputs; different keys must not evict
+  // or invalidate each other. Entries are bounded and expire after the TTL.
+  const readinessCache = new Map();
+  // Same-key calculations share one promise. The entry is removed in finally,
+  // and a timed-out/superseded calculation cannot write the cache because the
+  // write only happens inside this entry's race winner.
+  const readinessInFlight = new Map();
+  const cacheReadiness = (key, value) => {
+    readinessCache.delete(key);
+    readinessCache.set(key, { at: readinessNow(), value });
+    while (readinessCache.size > readinessCacheMaxEntries) {
+      readinessCache.delete(readinessCache.keys().next().value);
+    }
+  };
+  const readinessTimeoutError = () => {
+    const err = new Error(`readiness calculation timed out after ${readinessDeadlineMs}ms`);
+    err.code = "READINESS_TIMEOUT";
+    err.statusCode = 503;
+    return err;
+  };
   router.get("/knowledge-pipeline", asyncRoute(async (req, res) => {
     const w = req.workspace;
     const refresh = req.query?.refresh === "1";
@@ -201,20 +233,60 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       jobs: activeJobs,
       runLock: w.services.registry.runLockInfo?.() ?? null,
     });
-    if (!refresh && pipelineCache.key === key && Date.now() - pipelineCache.at < 15_000) {
-      return ok(res, { ...pipelineCache.value, cached: true });
+
+    // A refresh invalidates this key before any work starts. An ordinary
+    // request arriving during the refresh therefore cannot fall back to the
+    // previous READY result: it either joins the refresh or starts another.
+    if (refresh) readinessCache.delete(key);
+    if (!refresh) {
+      const cached = readinessCache.get(key);
+      if (cached && readinessNow() - cached.at < readinessCacheTtlMs) {
+        return ok(res, { ...cached.value, cached: true });
+      }
+      if (cached) readinessCache.delete(key);
     }
-    const value = await buildKnowledgePipeline({
-      store: w.services.store,
-      registry: w.services.registry,
-      frontier,
-      supervisor,
-      config,
-      pythonStorePath: w.pythonStorePath ?? pythonStorePath,
-      snapshotsDir: w.paths?.snapshots ?? config.paths.snapshots,
-      strictFreshOnly,
-    });
-    pipelineCache = { at: Date.now(), key, value };
+
+    let flight = readinessInFlight.get(key);
+    if (!flight) {
+      const controller = new AbortController();
+      const entry = { controller, timedOut: false, promise: null };
+      let timer = null;
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          entry.timedOut = true;
+          controller.abort();
+          reject(readinessTimeoutError());
+        }, readinessDeadlineMs);
+      });
+      const buildPromise = Promise.resolve().then(() => readinessBuild({
+        store: w.services.store,
+        registry: w.services.registry,
+        frontier,
+        supervisor,
+        config,
+        pythonStorePath: w.pythonStorePath ?? pythonStorePath,
+        snapshotsDir: w.paths?.snapshots ?? config.paths.snapshots,
+        strictFreshOnly,
+        signal: controller.signal,
+      }));
+      entry.promise = Promise.race([buildPromise, deadline])
+        .then((value) => {
+          if (entry.timedOut || controller.signal.aborted) throw readinessTimeoutError();
+          cacheReadiness(key, value);
+          return value;
+        })
+        .catch((err) => {
+          if (refresh) readinessCache.delete(key);
+          throw entry.timedOut ? readinessTimeoutError() : err;
+        })
+        .finally(() => {
+          clearTimeout(timer);
+          if (readinessInFlight.get(key) === entry) readinessInFlight.delete(key);
+        });
+      readinessInFlight.set(key, entry);
+      flight = entry;
+    }
+    const value = await flight.promise;
     ok(res, value);
   }));
 
