@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { ArticleStore } from "../src/storage/article-store.js";
+import { ArticleStore, projectArticle } from "../src/storage/article-store.js";
 
 const tmp = () => path.join(mkdtempSync(path.join(tmpdir(), "sma-store-")));
 
@@ -173,5 +173,87 @@ test("articlesPage order:'desc' returns newest first and paginates without gaps"
   assert.deepEqual(filtered.items.map((a) => a.articleId), [ids[4], ids[2]]);
   const next = store.articlesPage({ after: filtered.nextCursor, limit: 2, order: "desc", domain: "even" });
   assert.deepEqual(next.items.map((a) => a.articleId), [ids[0]]);
+  await store.close();
+});
+
+
+test("lightweight article projection never carries rawText", async () => {
+  const store = await ArticleStore.open(tmp());
+  const rawText = "RAW SOURCE ".repeat(1000);
+  const a = await store.ingestArticle({
+    text: "Curated article text remains available.",
+    domain: "general",
+    rawText,
+    sourceUrl: "https://example.test/projection",
+    model: "teacher-projection-v1",
+  });
+
+  const projected = projectArticle(store.getArticle(a.articleId));
+  assert.equal(projected.rawText, undefined);
+  assert.equal(projected.text, "Curated article text remains available.");
+  assert.equal(projected.articleId, a.articleId);
+  assert.equal(projected.sourceUrl, "https://example.test/projection");
+  assert.equal(projected.model, "teacher-projection-v1");
+
+  const page = store.articlesPage({ limit: 10, includeRawText: false });
+  assert.equal(page.items[0].rawText, undefined);
+  assert.equal(page.items[0].text, "Curated article text remains available.");
+
+  await store.recordReview({ articleId: a.articleId, verdict: "approve", authority: "human" });
+  const trainable = store.trainablePage({ limit: 10, includeRawText: false });
+  assert.equal(trainable.items[0].rawText, undefined);
+  assert.equal(trainable.items[0].text, "Curated article text remains available.");
+
+  const full = store.articlesPage({ limit: 10 });
+  assert.equal(full.items[0].rawText, rawText, "default internal pages retain durable rawText");
+  await store.close();
+});
+
+test("article cursor remains valid when new records are appended", async () => {
+  const store = await ArticleStore.open(tmp());
+  const ids = [];
+  for (let i = 0; i < 3; i += 1) {
+    const a = await store.ingestArticle({ text: `Append-safe article ${i} with prose.`, domain: "general" });
+    ids.push(a.articleId);
+  }
+  const first = store.articlesPage({ limit: 2, order: "desc" });
+  assert.deepEqual(first.items.map((a) => a.articleId), [ids[2], ids[1]]);
+  await store.ingestArticle({ text: "A newly appended article with prose.", domain: "general" });
+  const second = store.articlesPage({ after: first.nextCursor, limit: 2, order: "desc" });
+  assert.deepEqual(second.items.map((a) => a.articleId), [ids[0]], "append must not shift an existing cursor");
+  await store.close();
+});
+
+
+test("reviewed candidate indexes stay correct across review, consumption and status changes", async () => {
+  const store = await ArticleStore.open(tmp());
+  const a = await store.ingestArticle({ text: "Indexed article with enough prose for review.", domain: "general" });
+  assert.equal(store.articlesPage({ status: "REVIEWED", consumed: false }).items.length, 0);
+  await store.recordReview({ articleId: a.articleId, verdict: "approve", authority: "human" });
+  assert.deepEqual(store.articlesPage({ status: "REVIEWED", consumed: false }).items.map((x) => x.articleId), [a.articleId]);
+  await store.markConsumed([a.articleId], { runId: "run-index" });
+  assert.equal(store.articlesPage({ status: "REVIEWED", consumed: false }).items.length, 0);
+  assert.deepEqual(store.articlesPage({ status: "REVIEWED", consumed: true }).items.map((x) => x.articleId), [a.articleId]);
+  await store.setStatus(a.articleId, "PENDING_REVIEW", { reason: "index test" });
+  assert.equal(store.articlesPage({ status: "REVIEWED", consumed: true }).items.length, 0);
+  await store.setStatus(a.articleId, "REVIEWED", { reason: "index test restore" });
+  assert.deepEqual(store.articlesPage({ status: "REVIEWED", consumed: true }).items.map((x) => x.articleId), [a.articleId]);
+  await store.close();
+});
+
+
+test("descending cursor resumes correctly when its article leaves the filtered view", async () => {
+  const store = await ArticleStore.open(tmp());
+  const ids = [];
+  for (let i = 0; i < 12; i += 1) {
+    const a = await store.ingestArticle({ text: `Cursor mutation article ${i} with enough prose.`, domain: "general" });
+    await store.recordReview({ articleId: a.articleId, verdict: "approve", authority: "human" });
+    ids.push(a.articleId);
+  }
+  const first = store.articlesPage({ status: "REVIEWED", consumed: false, limit: 4, order: "desc" });
+  assert.deepEqual(first.items.map((a) => a.articleId), [ids[11], ids[10], ids[9], ids[8]]);
+  await store.markConsumed([first.nextCursor], { runId: "cursor-mutation" });
+  const second = store.articlesPage({ after: first.nextCursor, status: "REVIEWED", consumed: false, limit: 4, order: "desc" });
+  assert.deepEqual(second.items.map((a) => a.articleId), [ids[7], ids[6], ids[5], ids[4]]);
   await store.close();
 });

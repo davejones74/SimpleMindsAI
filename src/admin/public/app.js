@@ -7,6 +7,10 @@ const state = {
   workspaceInfo: null, // descriptor for the selected workspace
   overview: null,
   pipeline: null,
+  // Readiness is intentionally separate from the ordinary overview. It is
+  // loaded only when the operator asks, and a failed/last-known result is
+  // never presented as current READY.
+  readiness: { status: "idle", result: null, at: null, error: null },
   articles: { items: [], nextCursor: null, filters: {} },
   selectedArticle: null,
   chat: {
@@ -197,6 +201,8 @@ function selectWorkspace(id) {
   // Reset every per-workspace cache so nothing can bleed across stores.
   state.overview = null;
   state.pipeline = null;
+  state.readiness = { status: "idle", result: null, at: null, error: null };
+  refreshGeneration += 1;
   state.articles = { items: [], nextCursor: null, filters: {} };
   state.selectedArticle = null;
   state.mission = null;
@@ -220,11 +226,15 @@ function selectWorkspace(id) {
   };
   state.control = null;
   state.jobDetail = null;
+  state.openJobId = null;
+  writeJobHash(null);
   state.versions = [];
   state.selectedVersion = readPinnedVersion(id);
   renderWorkspaceBanner();
   updatePills();
-  loadVersions().finally(refresh);
+  // Do not let SSE begin before an initial watermark exists. The first
+  // overview response supplies the sequence used by the stream.
+  loadVersions().then(() => refresh()).finally(() => startSSEOnce());
 }
 
 // ------------------------------------------------- shared model-version pin
@@ -242,8 +252,10 @@ function writePinnedVersion(wsId, version) {
  * registry; the selector is honest when the store is unavailable.
  */
 async function loadVersions() {
+  const generation = refreshGeneration;
   let data;
   try { data = await api("/brain/versions"); } catch { data = { available: false, versions: [] }; }
+  if (generation !== refreshGeneration) return;
   state.versions = data?.versions ?? [];
   const sel = document.getElementById("modelVersion");
   if (!sel) return;
@@ -324,8 +336,19 @@ function setTab(tab) {
   refresh();
 }
 
-async function refresh() {
+let refreshCoordinator = null;
+let refreshEventFilter = () => true;
+let refreshGeneration = 0;
+
+/** Single-flight dashboard refresh; changes during a refresh coalesce to one. */
+function refresh() {
+  if (refreshCoordinator) return refreshCoordinator.request();
+  return performRefresh(refreshGeneration);
+}
+
+async function performRefresh(generation) {
   try {
+    if (generation !== refreshGeneration) return;
     if (state.workspaceInfo && !state.workspaceInfo.available) {
       updatePills();
       main.innerHTML = `<div class="panel notice"><div class="title bad">Workspace unavailable</div>
@@ -333,9 +356,18 @@ async function refresh() {
         <div class="small muted" style="margin-top:6px">No data is fabricated for a missing or invalid store.</div></div>`;
       return;
     }
-    state.overview = await api("/overview");
-    state.pipeline = await api("/knowledge-pipeline");
-    state.seq = Math.max(state.seq, state.overview.changeSeq ?? 0);
+    // The cheap overview ends the critical path. Readiness is deliberately not
+    // requested here; it is loaded by loadReadiness() only on operator action.
+    const overview = await api("/overview");
+    if (generation !== refreshGeneration) return;
+    state.overview = overview;
+    state.seq = Math.max(state.seq, overview.changeSeq ?? 0);
+    // A successful readiness calculation is current only until the underlying
+    // overview/store state is refreshed. Keep the result as historical evidence,
+    // but do not continue presenting it as current READY.
+    if (state.readiness.status === "ready") {
+      state.readiness = { ...state.readiness, status: "stale" };
+    }
     updatePills();
     if (state.tab === "dashboard") renderDashboard();
     if (state.tab === "articles") await loadArticles();
@@ -347,7 +379,27 @@ async function refresh() {
     if (state.tab === "trends") await loadTrends();
     if (state.tab === "sources") await loadSources();
   } catch (err) {
+    if (generation !== refreshGeneration) return;
     main.innerHTML = `<div class="panel notice"><div class="title bad">Portal error</div><div class="muted">${esc(err.message)}</div></div>`;
+  }
+}
+
+/** Explicit readiness load. Historical results remain historical on failure. */
+async function loadReadiness({ force = false } = {}) {
+  if (state.readiness.status === "loading") return;
+  const generation = refreshGeneration;
+  state.readiness = { ...state.readiness, status: "loading", error: null };
+  if (state.tab === "dashboard") renderDashboard();
+  try {
+    const result = await api(`/knowledge-pipeline${force ? "?refresh=1" : ""}`);
+    if (generation !== refreshGeneration) return;
+    state.pipeline = result;
+    state.readiness = { status: "ready", result, at: new Date().toISOString(), error: null };
+    if (state.tab === "dashboard") renderDashboard();
+  } catch (err) {
+    if (generation !== refreshGeneration) return;
+    state.readiness = { ...state.readiness, status: "error", error: err.message };
+    if (state.tab === "dashboard") renderDashboard();
   }
 }
 
@@ -398,16 +450,52 @@ function renderDashboard() {
   if (!o) return;
   const p = state.pipeline;
   const a = o.articles;
-  const q = p?.queues ?? {};
-  const r = p?.readiness ?? null;
-  const f = p?.funnel ?? null;
-  const integrity = p?.integrity;
+  const readinessState = state.readiness ?? { status: "idle", result: null, at: null, error: null };
+  const r = p?.readiness ?? readinessState.result?.readiness ?? null;
+  const historical = (readinessState.status === "error" || readinessState.status === "stale" || readinessState.status === "loading") && Boolean(r);
+  const currentReady = readinessState.status === "ready" && r?.ready === true;
+  // Queue/funnel/integrity data is current only when the readiness pipeline
+  // result is current. After an overview update the prior pipeline is retained
+  // only as labeled historical readiness evidence.
+  const currentPipeline = readinessState.status === "ready" ? p : null;
+  const q = currentPipeline?.queues ?? {
+    collected: a.totalArticles,
+    awaitingReview: (a.byStatus?.INGESTED ?? 0) + (a.byStatus?.PENDING_REVIEW ?? 0) + (a.byStatus?.UNRESOLVED ?? 0),
+    reviewed: a.reviewed,
+    freshTrainable: null,
+    replayEligible: a.replayEligible ?? null,
+    deferred: a.deferredFresh ?? null,
+    quarantined: a.quarantined,
+    rejected: a.rejected,
+  };
+  const f = currentPipeline?.funnel ?? null;
+  const integrity = currentPipeline?.integrity;
   const blocking = r?.blockingReasons?.[0]?.message ?? null;
   const limiting = r?.limitingCondition === "fresh-tokens"
     ? `Waiting for ${fmt(r.missingFreshTokens)} additional fresh trainable tokens.`
     : r?.limitingCondition === "validation-bank"
       ? "Waiting for the validation bank to satisfy the required block count."
-      : r?.ready ? "Ready for training." : blocking ?? "Pipeline readiness unavailable.";
+      : currentReady ? "Ready for training." : blocking ?? "Pipeline readiness unavailable.";
+  const readinessLabel = readinessState.status === "loading"
+    ? "Readiness loading…"
+    : readinessState.status === "error"
+      ? "Readiness refresh failed"
+      : readinessState.status === "ready"
+        ? "Readiness calculated"
+        : readinessState.status === "stale"
+          ? "Readiness is historical"
+          : "Readiness not loaded";
+  const readinessBadge = readinessState.status === "loading"
+    ? badge("PENDING_REVIEW", "LOADING")
+    : readinessState.status === "error"
+      ? badge("REJECTED", "ERROR")
+      : currentReady
+        ? badge("REVIEWED", "READY")
+        : readinessState.status === "ready"
+          ? badge("PENDING_REVIEW", "WAITING")
+          : readinessState.status === "stale"
+            ? badge("PENDING_REVIEW", "HISTORICAL")
+            : badge("PENDING_REVIEW", "NOT LOADED");
   main.innerHTML = `
     <h2 class="section-title">Knowledge pipeline <span class="sm">${versionScope()}</span></h2>
     <div class="grid">
@@ -421,7 +509,8 @@ function renderDashboard() {
       ${pipelineCard("Rejected", q.rejected, "rejected")}
     </div>
     <div class="panel" style="margin-top:16px">
-      <div class="k">Ready for training ${r?.ready ? badge("REVIEWED", "READY") : badge("PENDING_REVIEW", "WAITING")}</div>
+      <div class="k">${esc(readinessLabel)} ${readinessBadge}</div>
+      ${historical ? `<div class="small warn" style="margin-top:8px">Showing the last successful calculation from ${when(readinessState.at)}. It is historical evidence, not a current READY result.</div>` : ""}
       ${r ? `
         <div class="grid" style="margin-top:10px">
           <div class="card"><div class="k">Fresh articles</div><div class="v">${fmt(r.freshArticles)}</div></div>
@@ -432,10 +521,15 @@ function renderDashboard() {
           <div class="card"><div class="k">Batch tokens</div><div class="v">${fmt(r.combinedTokens)}</div><div class="small muted">${r.measuredWithTokenizer ? "tokenizer-authoritative" : "estimated — tokenizer unavailable"}</div></div>
           ${r.trainingPreflightTokens != null ? `<div class="card"><div class="k">Training preflight</div><div class="v">${fmt(r.trainingPreflightTokens)}</div><div class="small muted">${r.trainingPreflightMissingTokens ? `${fmt(r.trainingPreflightMissingTokens)} short` : "ready"}</div></div>` : ""}
         </div>
-        <div class="small ${r.ready ? "" : "warn"}" style="margin-top:10px">${esc(limiting)}</div>
+        <div class="small ${currentReady ? "" : "warn"}" style="margin-top:10px">${esc(limiting)}</div>
         ${r.measurementReason ? `<div class="small muted">${esc(r.measurementReason)}</div>` : ""}
         ${r.snapshot ? `<div class="small muted">Latest snapshot: ${esc(r.snapshot.datasetId ?? "—")} · ${esc(r.snapshot.status ?? "unknown")} · ${fmt(r.snapshot.freshTokens)} fresh tokens · ${esc(r.snapshot.reason ?? "reported separately")}${r.snapshot.sha256 ? ` · ${esc(shortHash(r.snapshot.sha256))}` : ""}</div>` : ""}
       ` : `<div class="muted">Authoritative readiness is unavailable.</div>`}
+      ${readinessState.status === "error" ? `<div class="small bad" style="margin-top:8px">${esc(readinessState.error ?? "readiness refresh failed")}</div>` : ""}
+      <div class="toolbar" style="margin-top:10px">
+        <button data-readiness-load data-readiness-force="${readinessState.status === "ready" || readinessState.status === "stale" ? "1" : "0"}">${readinessState.status === "ready" || readinessState.status === "stale" ? "Refresh readiness" : "Load readiness"}</button>
+        ${readinessState.at && (readinessState.status === "ready" || readinessState.status === "stale" || readinessState.status === "error") ? `<span class="small muted">calculated ${when(readinessState.at)}</span>` : ""}
+      </div>
     </div>
     ${integrity && !integrity.ok ? `<div class="panel notice"><div class="title warn">Queue reconciliation warnings</div><ul class="small">${integrity.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>` : ""}
     <div class="cols" style="margin-top:16px">
@@ -459,7 +553,7 @@ function renderDashboard() {
           <tr><td>Cap-eligible fresh</td><td>${fmt(f.capEligible)}</td></tr>
           <tr><td>Fresh tokens</td><td>${fmt(f.freshTokens)}</td></tr>
         </table>
-        <div class="small muted" style="margin-top:6px">${p?.exclusions ? Object.entries(p.exclusions.contentQuality ?? {}).sort((x,y)=>y[1]-x[1]).slice(0,8).map(([k,v])=>`${esc(k)} ${fmt(v)}`).join(" · ") : ""}</div>` : `<div class="muted">Funnel unavailable.</div>`}
+        <div class="small muted" style="margin-top:6px">${currentPipeline?.exclusions ? Object.entries(currentPipeline.exclusions.contentQuality ?? {}).sort((x,y)=>y[1]-x[1]).slice(0,8).map(([k,v])=>`${esc(k)} ${fmt(v)}`).join(" · ") : ""}</div>` : `<div class="muted">Funnel unavailable.</div>`}
       </div>
     </div>
     <div class="cols">
@@ -478,7 +572,7 @@ function renderDashboard() {
     </div>
     <div class="panel">
       <div class="k">Pipeline jobs & stalls</div>
-      ${p ? renderPipelineJobs(p) : `<div class="muted">pipeline status unavailable</div>`}
+      ${currentPipeline ? renderPipelineJobs(currentPipeline) : `<div class="muted">pipeline status unavailable</div>`}
     </div>
     <div class="panel">
       <div class="k">Acquisition (frontier)</div>
@@ -508,6 +602,9 @@ function renderPipelineJobs(p) {
 }
 
 function wireDashboard() {
+  for (const el of main.querySelectorAll("[data-readiness-load]")) {
+    el.addEventListener("click", () => loadReadiness({ force: el.dataset.readinessForce === "1" }));
+  }
   for (const el of main.querySelectorAll("[data-queue]")) {
     el.addEventListener("click", (e) => {
       e.preventDefault();
@@ -658,6 +755,7 @@ function stagedTable(py) {
 
 // ---------------------------------------------------------------- articles
 async function loadArticles() {
+  const generation = refreshGeneration;
   const f = state.articles.filters;
   const q = new URLSearchParams();
   q.set("limit", "50");
@@ -665,6 +763,7 @@ async function loadArticles() {
   for (const key of ["status", "importance", "domain", "consumed"]) if (f[key]) q.set(key, f[key]);
   if (state.articles.nextCursor) q.set("after", state.articles.nextCursor);
   const page = await api(`/articles?${q.toString()}`);
+  if (generation !== refreshGeneration) return;
   state.articles.items = state.articles.nextCursor ? [...state.articles.items, ...page.items] : page.items;
   state.articles.nextCursor = page.nextCursor;
   renderArticles();
@@ -782,10 +881,12 @@ function wireArticles() {
 }
 
 async function openArticle(articleId) {
+  const generation = refreshGeneration;
   const box = document.getElementById("articleDetail");
   box.innerHTML = `<div class="panel loading">Loading article…</div>`;
   try {
     const a = await api(`/articles/${encodeURIComponent(articleId)}`);
+    if (generation !== refreshGeneration) return;
     box.innerHTML = articleDetail(a);
     wireDetail(a);
     // The detail panel sits below the (potentially long) article table, so
@@ -873,7 +974,9 @@ function wireDetail(a) {
 
 // -------------------------------------------------------------------- chat
 async function loadChat() {
+  const generation = refreshGeneration;
   try { state.chat.identity = await api("/chat/identity"); } catch (err) { state.chat.identity = { error: err.message }; }
+  if (generation !== refreshGeneration) return;
   if (!state.chat.currentConversationId && state.selectedVersion) {
     state.chat.currentConvVersion = state.selectedVersion;
   }
@@ -983,8 +1086,13 @@ function renderChat() {
 
 // ------------------------------------------------------- mission & strategy
 async function loadMission() {
-  state.mission = await api("/mission");
-  state.strategy = await api("/strategy");
+  const generation = refreshGeneration;
+  const mission = await api("/mission");
+  if (generation !== refreshGeneration) return;
+  const strategy = await api("/strategy");
+  if (generation !== refreshGeneration) return;
+  state.mission = mission;
+  state.strategy = strategy;
   renderMission();
 }
 
@@ -1122,7 +1230,10 @@ function wireMission() {
 
 // -------------------------------------------------------------- review cycles
 async function loadCycles() {
-  state.cycles = await api("/review-cycles");
+  const generation = refreshGeneration;
+  const cycles = await api("/review-cycles");
+  if (generation !== refreshGeneration) return;
+  state.cycles = cycles;
   renderCycles();
 }
 
@@ -1162,7 +1273,10 @@ function renderCycles() {
 
 // ------------------------------------------------------------ training history
 async function loadHistory() {
-  state.history = await api("/training-history");
+  const generation = refreshGeneration;
+  const history = await api("/training-history");
+  if (generation !== refreshGeneration) return;
+  state.history = history;
   renderHistory();
 }
 
@@ -1296,8 +1410,12 @@ async function ensureTrendsModel() {
 }
 
 async function loadTrends() {
+  const generation = refreshGeneration;
   await ensureTrendsModel();
-  state.trends = await api(`/metrics${state.selectedVersion ? `?version=${encodeURIComponent(state.selectedVersion)}` : ""}`);
+  if (generation !== refreshGeneration) return;
+  const trends = await api(`/metrics${state.selectedVersion ? `?version=${encodeURIComponent(state.selectedVersion)}` : ""}`);
+  if (generation !== refreshGeneration) return;
+  state.trends = trends;
   state.trendsExtrasError = null;
   renderTrends();
   if (state.trendsTab === "events") ensureTrendExtras();
@@ -1392,6 +1510,7 @@ function renderTrends() {
 // direct handle on it, so every number and row here comes from the admin API:
 // this tab is a view over persisted state, never a cache that could drift.
 async function loadSources() {
+  const generation = refreshGeneration;
   // Never leave the tab blank: a spinner says "measuring", which is the truth.
   main.innerHTML = `<h2 class="section-title">Sources &amp; Domains</h2><div class="panel loading">Loading discovered domains…</div>`;
   let stats = null;
@@ -1404,6 +1523,7 @@ async function loadSources() {
   } catch (err) {
     error = err.message;
   }
+  if (generation !== refreshGeneration) return;
   renderSources({ stats, domains, error });
 }
 
@@ -2023,6 +2143,7 @@ function renderLineageTab(m) {
 
 // ---------------------------------------------------------------- run events
 function ensureTrendExtras({ force = false } = {}) {
+  const generation = refreshGeneration;
   if (state.trendsExtrasLoading) return;
   if (!state.trends && !force) return;
   if (state.trendsExtras && !force) return;
@@ -2035,13 +2156,16 @@ function ensureTrendExtras({ force = false } = {}) {
   if (box) box.innerHTML = `<span class="spinner"></span> Loading durable run details…`;
   api("/training-history")
     .then((history) => {
+      if (generation !== refreshGeneration) return;
       state.trendsExtras = trendsModel.indexHistory(history);
       state.trendsExtrasError = null;
     })
     .catch((err) => {
+      if (generation !== refreshGeneration) return;
       state.trendsExtrasError = err.message;
     })
     .finally(() => {
+      if (generation !== refreshGeneration) return;
       state.trendsExtrasLoading = false;
       const status = document.getElementById("trendsRunExtrasStatus");
       if (status) {
@@ -2381,12 +2505,14 @@ function wireTrends() {
 
 // ------------------------------------------------------- learning & training
 async function loadControl() {
+  const generation = refreshGeneration;
   const [jobs, eligibility, teacher, versions] = await Promise.all([
     api("/jobs").catch((err) => ({ error: err.message, jobs: [] })),
     api("/training/eligibility").catch((err) => ({ error: err.message })),
     api("/teacher").catch((err) => ({ error: err.message })),
     api("/brain/versions").catch((err) => ({ error: err.message, available: false, versions: [] })),
   ]);
+  if (generation !== refreshGeneration) return;
   state.control = { jobs: jobs.jobs ?? [], jobsError: jobs.error ?? null, eligibility, teacher, versions: versions.versions ?? [], versionsUnavailable: versions.available === false };
   state.versions = versions.versions ?? state.versions;
   renderControl();
@@ -2727,6 +2853,7 @@ function wireControl() {
 }
 
 async function openJob(jobId, { silent = false } = {}) {
+  const generation = refreshGeneration;
   const box = document.getElementById("jobDetail");
   if (!box) return;
   state.openJobId = jobId;
@@ -2735,9 +2862,9 @@ async function openJob(jobId, { silent = false } = {}) {
   if (!silent) box.innerHTML = `<div class="panel loading">Loading job…</div>`;
   try {
     const d = await api(`/jobs/${encodeURIComponent(jobId)}`);
-    // The view may have moved on (tab switch, another job opened) while this
-    // request was in flight; never paint a stale job over the current one.
-    if (state.openJobId !== jobId) return;
+    // The view may have moved on (tab switch, another job opened, or a workspace
+    // switch) while this request was in flight; never paint stale state.
+    if (generation !== refreshGeneration || state.openJobId !== jobId) return;
     const current = document.getElementById("jobDetail");
     if (!current) return;
     current.innerHTML = `
@@ -2754,7 +2881,7 @@ async function openJob(jobId, { silent = false } = {}) {
       </div>`;
     current.querySelector("[data-close-job]")?.addEventListener("click", () => closeJob());
   } catch (err) {
-    if (state.openJobId !== jobId) return;
+    if (generation !== refreshGeneration || state.openJobId !== jobId) return;
     const current = document.getElementById("jobDetail");
     if (current) current.innerHTML = `<div class="panel notice"><span class="bad">${esc(err.message)}</span></div>`;
   }
@@ -2780,6 +2907,8 @@ function markSelectedJob(jobId) {
 }
 
 // --------------------------------------------------------------------- SSE
+let sseStarted = false;
+
 function connectSSE() {
   if (!window.EventSource) return;
   const es = new EventSource(`${API}/events?since=${state.seq}`);
@@ -2795,7 +2924,13 @@ function connectSSE() {
     } catch {}
   });
   es.addEventListener("change", (e) => {
-    try { const d = JSON.parse(e.data); state.seq = Math.max(state.seq, d.seq ?? 0); } catch {}
+    try {
+      const d = JSON.parse(e.data);
+      state.seq = Math.max(state.seq, d.seq ?? 0);
+      // Logs and high-frequency progress are not overview state. They must not
+      // trigger a full dashboard refresh; meaningful lifecycle events still do.
+      if (!refreshEventFilter(d)) return;
+    } catch {}
     schedule();
   });
   es.addEventListener("resync", () => refresh());
@@ -2831,8 +2966,23 @@ watchJobHash();
 for (const b of document.querySelectorAll("#tabs button")) b.addEventListener("click", () => setTab(b.dataset.tab));
 document.getElementById("workspaceSelect")?.addEventListener("change", (e) => selectWorkspace(e.target.value));
 document.getElementById("modelVersion")?.addEventListener("change", (e) => setPinnedVersion(e.target.value));
-loadWorkspaces().catch((err) => {
-  main.innerHTML = `<div class="panel notice"><div class="title bad">Cannot load workspaces</div><div class="muted">${esc(err.message)}</div></div>`;
-});
-connectSSE();
+async function bootDashboard() {
+  try {
+    const coordinator = await import("./refresh-coordinator.js");
+    refreshCoordinator = coordinator.createRefreshCoordinator(() => performRefresh(refreshGeneration));
+    refreshEventFilter = coordinator.shouldRefreshForEvent;
+  } catch (err) {
+    main.innerHTML = `<div class="panel notice"><div class="title bad">Cannot initialise dashboard</div><div class="muted">${esc(err.message)}</div></div>`;
+    return;
+  }
+  loadWorkspaces().catch((err) => {
+    main.innerHTML = `<div class="panel notice"><div class="title bad">Cannot load workspaces</div><div class="muted">${esc(err.message)}</div></div>`;
+  });
+}
+function startSSEOnce() {
+  if (sseStarted) return;
+  sseStarted = true;
+  connectSSE();
+}
 setInterval(() => { if (!state.live) updatePills(); }, 5000);
+bootDashboard();

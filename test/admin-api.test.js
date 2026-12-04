@@ -8,7 +8,7 @@ import { ArticleStore } from "../src/storage/article-store.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
 import { GovernanceStore } from "../src/admin/governance-store.js";
 import { ChangeFeed } from "../src/admin/change-feed.js";
-import { attachAdmin } from "../src/admin/routes.js";
+import { attachAdmin, clampArticleLimit } from "../src/admin/routes.js";
 import { JobSupervisor } from "../src/jobs/supervisor.js";
 import { Frontier } from "../src/frontier.js";
 
@@ -337,6 +337,44 @@ test("observability: a WAITING transition is emitted over the change feed with i
     assert.ok(waitEvent, "a job.status event carrying the waiting reason is emitted");
     assert.equal(waitEvent.data.waitingReason, "no-eligible-unconsumed-material");
     await h.supervisor.stop(job.jobId);
+  } finally {
+    await h.close();
+  }
+});
+
+
+test("admin article list/detail omit rawText while explicit raw-text access works", async () => {
+  const h = await harness();
+  try {
+    const rawText = "RAW FETCHED SOURCE ".repeat(5000);
+    const a = await h.store.ingestArticle({
+      text: "Ordinary curated article text.",
+      domain: "general",
+      rawText,
+      sourceUrl: "https://example.test/raw",
+    });
+    const list = await jget(`${h.base}/api/admin/articles?limit=10`);
+    assert.equal(list.status, 200);
+    assert.equal(list.body.items.length, 1);
+    assert.equal(list.body.items[0].rawText, undefined);
+    assert.equal(list.body.items[0].text, "Ordinary curated article text.");
+
+    const detail = await jget(`${h.base}/api/admin/articles/${a.articleId}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.rawText, undefined);
+    assert.equal(detail.body.text, "Ordinary curated article text.");
+
+    const raw = await jget(`${h.base}/api/admin/articles/${a.articleId}/raw-text`);
+    assert.equal(raw.status, 200);
+    assert.equal(raw.body.rawText, rawText);
+
+    assert.equal(clampArticleLimit(undefined), 50);
+    assert.equal(clampArticleLimit("invalid"), 50);
+    assert.equal(clampArticleLimit(0), 50);
+    assert.equal(clampArticleLimit(-1), 50);
+    assert.equal(clampArticleLimit(1), 1);
+    assert.equal(clampArticleLimit(10), 10);
+    assert.equal(clampArticleLimit(100000), 200);
   } finally {
     await h.close();
   }

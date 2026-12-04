@@ -238,3 +238,70 @@ test("a missing loss is never coerced to zero in the trends graph", async () => 
   assert.ok(body.includes("value === null"), "finiteOrNull does not reject null before coercion");
   assert.ok(body.includes("Number(value)"), "finiteOrNull does not coerce after the guard");
 });
+
+
+test("dashboard readiness is lazy and refresh/SSE work is coordinated", async () => {
+  const app = await readFile(path.join(PUBLIC, "app.js"), "utf8");
+  const refreshStart = app.indexOf("async function performRefresh(");
+  const readinessStart = app.indexOf("/** Explicit readiness load.");
+  assert.ok(refreshStart >= 0 && readinessStart > refreshStart, "performRefresh/loadReadiness missing");
+  const refreshBody = app.slice(refreshStart, readinessStart);
+  assert.ok(!refreshBody.includes("/knowledge-pipeline"), "ordinary refresh still blocks on readiness");
+  assert.ok(app.includes("async function loadReadiness("), "explicit readiness loader missing");
+  assert.ok(app.includes("/knowledge-pipeline${force"), "explicit readiness loader does not call the authoritative endpoint");
+  assert.ok(app.includes("data-readiness-load"), "readiness panel has no explicit load control");
+  assert.ok(app.includes('state.readiness = { status: "idle"'), "readiness lacks an explicit not-loaded state");
+
+  assert.ok(app.includes("createRefreshCoordinator"), "refresh coordinator not wired");
+  assert.ok(app.includes("function startSSEOnce("), "SSE startup is not gated after initial state");
+  assert.ok(app.includes("loadVersions().then(() => refresh()).finally(() => startSSEOnce())"), "SSE starts before initial overview");
+  assert.ok(!/\nconnectSSE\(\);/.test(app), "SSE still connects unconditionally at boot");
+  assert.ok(app.includes("new EventSource(`${API}/events?since=${state.seq}`)"), "SSE does not use the established watermark");
+  assert.ok(app.includes("refreshEventFilter"), "event filter not wired");
+});
+
+
+test("refresh coordinator is single-flight and coalesces queued work", async () => {
+  const { createRefreshCoordinator, shouldRefreshForEvent } = await import("../src/admin/public/refresh-coordinator.js");
+  let calls = 0;
+  let release;
+  const first = new Promise((resolve) => { release = resolve; });
+  const coordinator = createRefreshCoordinator(async () => {
+    calls += 1;
+    if (calls === 1) await first;
+  });
+
+  const a = coordinator.request();
+  const b = coordinator.request();
+  assert.equal(a, b, "concurrent refreshes must share one promise");
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  release();
+  await a;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2, "one queued refresh should run after the in-flight refresh");
+  assert.equal(coordinator.inFlight, null);
+  assert.equal(coordinator.queued, false);
+
+  assert.equal(shouldRefreshForEvent({ type: "job.log" }), false);
+  assert.equal(shouldRefreshForEvent({ type: "job.progress" }), false);
+  assert.equal(shouldRefreshForEvent({ type: "training.telemetry" }), false);
+  assert.equal(shouldRefreshForEvent({ type: "job.status" }), true);
+  assert.equal(shouldRefreshForEvent({ type: "article.ingested" }), true);
+});
+
+
+test("dashboard page loaders guard against stale workspace responses and stale pipeline data", async () => {
+  const app = await readFile(path.join(PUBLIC, "app.js"), "utf8");
+  for (const fn of ["loadVersions", "loadArticles", "loadChat", "loadMission", "loadCycles", "loadHistory", "loadTrends", "loadSources", "loadControl"]) {
+    const start = app.indexOf(`async function ${fn}(`);
+    assert.ok(start >= 0, `${fn} missing`);
+    const next = app.indexOf("\nasync function ", start + 1);
+    const body = app.slice(start, next > 0 ? next : app.length);
+    assert.match(body, /const generation = refreshGeneration/, `${fn} does not capture request generation`);
+    assert.match(body, /generation !== refreshGeneration/, `${fn} can apply a stale response`);
+  }
+  assert.match(app, /const currentPipeline = readinessState\.status === "ready" \? p : null/, "stale pipeline data is not isolated");
+  assert.match(app, /state\.openJobId = null;\n  writeJobHash\(null\);/, "workspace switch does not clear an open job");
+  assert.match(app, /generation !== refreshGeneration \|\| state\.openJobId !== jobId/, "job detail can paint across a workspace switch");
+});

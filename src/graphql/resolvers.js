@@ -22,6 +22,12 @@ const verdictToDomain = (v) => (v ? String(v).toLowerCase() : undefined);
 const authToEnum = (v) => (v ? String(v).toUpperCase() : null);
 const authToDomain = (v) => (v ? String(v).toLowerCase() : undefined);
 
+function boundArticleLimit(value, fallback = 100) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(200, Math.max(1, Math.floor(n)));
+}
+
 export const resolvers = {
   Article: {
     importance: (a) => impToEnum(a.importance),
@@ -64,10 +70,10 @@ export const resolvers = {
   Query: {
     stats: (_, __, { store }) => store.getStats(),
     articles: (_, { after, limit, status, importance, consumed, domain }, { store }) =>
-      store.articlesPage({ after, limit: limit ?? 100, status, importance: impToDomain(importance), consumed, domain }),
+      store.articlesPage({ after, limit: boundArticleLimit(limit), status, importance: impToDomain(importance), consumed, domain, includeRawText: false }),
     article: (_, { articleId }, { store }) => store.getArticle(articleId),
-    trainableArticles: (_, { after, limit }, { store }) => store.trainablePage({ after, limit: limit ?? 100 }),
-    reviewQueue: (_, { after, limit }, { store }) => store.reviewQueue({ after, limit: limit ?? 100 }),
+    trainableArticles: (_, { after, limit }, { store }) => store.trainablePage({ after, limit: boundArticleLimit(limit), includeRawText: false }),
+    reviewQueue: (_, { after, limit }, { store }) => store.reviewQueue({ after, limit: boundArticleLimit(limit), includeRawText: false }),
 
     // ---- registry reads ----
     datasetSnapshots: (_, __, { registry }) => (registry?.listSnapshots() ?? []).map(toSnapshot),

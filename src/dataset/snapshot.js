@@ -360,13 +360,13 @@ export function collectRowsFromArticles(
     const priority = preferUnexposed instanceof Set && preferUnexposed.size > 0 ? preferUnexposed : null;
     const freshCandidates = [];
     let cursor = null;
-    let guard = 0;
-    while (guard++ < 200) {
+    while (true) {
       const { items, nextCursor } = store.articlesPage({
         after: cursor,
         limit: 200,
         status: "REVIEWED",
         consumed,
+        includeRawText: false,
         ...(replayOnlyOnly ? { replayOnly: true } : {}),
       });
       for (const a of items) {
@@ -396,7 +396,7 @@ export function collectRowsFromArticles(
           fallback.push(a);
         }
       }
-      if (!nextCursor) break;
+      if (!nextCursor || nextCursor === cursor) break;
       cursor = nextCursor;
       if (!consumed && !replayOnlyOnly && !priority && freshCandidates.length >= target * 8) break;
     }
@@ -474,7 +474,7 @@ export function collectRowsFromArticles(
         if (priority && !priority.has(a.articleId)) preferred.push(a);
         else fallback.push(a);
       }
-      if (preferred.length >= target && (!priority || priority.size === 0)) break;
+      if (preferred.length >= target) break;
     }
     if (!priority) return fallback.slice(0, target);
     if (preferred.length >= target) return preferred.slice(0, target);
@@ -686,8 +686,7 @@ function drainArticlePool(store, {
   const fallback = [];
   const priority = preferUnexposed instanceof Set && preferUnexposed.size > 0 ? preferUnexposed : null;
   let cursor = null;
-  let guard = 0;
-  while ((priority ? preferred.length : fallback.length) < target && guard++ < 200) {
+  while ((priority ? preferred.length : fallback.length) < target) {
     const { items, nextCursor } = store.articlesPage({
       after: cursor,
       limit: 200,
@@ -701,7 +700,7 @@ function drainArticlePool(store, {
       else fallback.push(article);
       if (priority && preferred.length >= target) break;
     }
-    if (!nextCursor) break;
+    if (!nextCursor || nextCursor === cursor) break;
     cursor = nextCursor;
   }
   if (!priority) return fallback.slice(0, target);

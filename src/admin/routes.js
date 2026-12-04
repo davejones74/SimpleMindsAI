@@ -26,6 +26,7 @@ import { config } from "../config.js";
 import { buildKnowledgePipeline, getRunMembership, getArticleTrainingHistory, readinessCacheKey } from "./knowledge-pipeline.js";
 import { validateBlueprint } from "./public/brain/schema.js";
 import { buildKnowledgeAccumulation } from "./knowledge-accumulation.js";
+import { projectArticle } from "../storage/article-store.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
@@ -37,6 +38,14 @@ const MAX_BLUEPRINT_BYTES = 50 * 1024 * 1024;
 const READINESS_DEADLINE_MS = 30_000;
 const READINESS_CACHE_TTL_MS = 15_000;
 const READINESS_CACHE_MAX_ENTRIES = 16;
+const MAX_ARTICLE_PAGE_SIZE = 200;
+
+/** Bounded article-list page size; invalid values use the default of 50. */
+export function clampArticleLimit(value, { defaultValue = 50, max = MAX_ARTICLE_PAGE_SIZE } = {}) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return defaultValue;
+  return Math.min(max, Math.max(1, Math.floor(n)));
+}
 
 /**
  * Admin portal backend — REST + SSE mounted onto the EXISTING server.
@@ -331,18 +340,19 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
 
   // ------------------------------------------------------------- articles
   router.get("/articles", asyncRoute(async (req, res) => {
-    const { after = null, limit = 50, status, importance, consumed, domain } = req.query;
+    const { after = null, limit, status, importance, consumed, domain } = req.query;
     // The portal lists newest-first; other store callers keep the ascending
     // default, so the direction is fixed here rather than in the store.
     const order = req.query.order === "asc" ? "asc" : "desc";
     ok(res, req.workspace.services.store.articlesPage({
       after,
-      limit: Number(limit) || 50,
+      limit: clampArticleLimit(limit),
       status: status || undefined,
       importance: importance || undefined,
       consumed: consumed === undefined ? undefined : consumed === "true",
       domain: domain || undefined,
       order,
+      includeRawText: false,
     }));
   }));
 
@@ -350,11 +360,20 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
     ok(res, getArticleTrainingHistory({ store: req.workspace.services.store, articleId: req.params.articleId }));
   }));
 
+  // Explicit raw-text access. Ordinary list/detail responses deliberately omit
+  // this large provenance field.
+  router.get("/articles/:articleId/raw-text", asyncRoute(async (req, res) => {
+    const a = req.workspace.services.store.getArticle(req.params.articleId);
+    if (!a) return fail(res, new Error("unknown article"), 404);
+    if (typeof a.rawText !== "string") return fail(res, new Error("raw text unavailable"), 404);
+    ok(res, { articleId: a.articleId, rawText: a.rawText });
+  }));
+
   router.get("/articles/:articleId", asyncRoute(async (req, res) => {
     const s = req.workspace.services.store;
     const a = s.getArticle(req.params.articleId);
     if (!a) return fail(res, new Error("unknown article"), 404);
-    ok(res, { ...a, reviews: s.reviewsFor(a.articleId), events: s.events.filter((e) => e.articleId === a.articleId) });
+    ok(res, { ...projectArticle(a), reviews: s.reviewsFor(a.articleId), events: s.events.filter((e) => e.articleId === a.articleId) });
   }));
 
   router.post("/articles/select-for-review", blockWrites, asyncRoute(async (req, res) => {

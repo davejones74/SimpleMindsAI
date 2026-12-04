@@ -72,6 +72,37 @@ const COLLECTIONS = {
 /** Old pair-based files. Detected read-only, never loaded as a source of truth. */
 const LEGACY_FILES = ["prompts.ndjson", "completions.ndjson", "rewards.ndjson", "state.ndjson", "runs.ndjson"];
 
+/**
+ * Explicit light-weight article projection for ordinary list/readiness paths.
+ * rawText is deliberately opt-in; the durable record and getArticle() remain
+ * unchanged, so authorised detail/raw-text paths can still access it.
+ */
+const ARTICLE_READ_FIELDS = Object.freeze([
+  "articleId", "contentHash", "text", "title", "domain", "category", "tags",
+  "importance", "importanceSource", "importanceDecidedBy", "importanceReviewId",
+  "suggestedImportance", "status", "origin", "source", "model", "sourceDomain", "sourceUrl",
+  "originalSourceUrl", "canonicalSourceUrl", "sourcePublisher", "publisherDomain",
+  "fetchedUrl", "htmlLang", "fetchedContentHash", "fetchedAt", "extraction",
+  "licence", "uncertainty", "missionRelevance", "reviewRequested", "selectionReasons",
+  "decidedBy", "reviewCycleId", "createdAt", "updatedAt", "consumedAt", "consumedRef",
+  "replayOnly", "deferralRetries", "deferredRunId", "deferredReason", "deferredUntil",
+  "replayEligible", "replayEligibilityReason", "replayEligibilityAt", "excludedReason",
+  "replayExclusionReason", "validationOnly", "validationBankVersion",
+  "validationReservedAt", "validationReservationReason", "validationReleasedAt",
+  "validationReleaseReason", "quarantined", "quarantineReason", "quarantineDetail",
+  "quarantinePrevStatus", "quarantineAt", "quarantineReleasedAt", "licenceResolvedAt",
+]);
+
+export function projectArticle(article, { includeRawText = false } = {}) {
+  if (!article) return article;
+  const out = {};
+  for (const key of ARTICLE_READ_FIELDS) {
+    if (article[key] !== undefined) out[key] = article[key];
+  }
+  if (includeRawText && article.rawText !== undefined) out.rawText = article.rawText;
+  return out;
+}
+
 export class ArticleStore {
   static async open(dir = process.env.ARTICLE_DIR ?? process.env.BUFFER_DIR ?? path.resolve("data", "articles"), { readOnly = false, retainRawText = true, policy = DEFAULT_POLICY, domainRegistry = null, languageFilter = config.languageFilter, missionTexts = [], missionRelevanceEnabled = config.missionRelevanceEnabled, licence = config.licence } = {}) {
     const s = new ArticleStore(dir, { readOnly, retainRawText, policy, domainRegistry, languageFilter, missionTexts, missionRelevanceEnabled, licence });
@@ -121,6 +152,11 @@ export class ArticleStore {
 
     this.articles = new Map();
     this.articleOrder = [];
+    this.articleIndexById = new Map();
+    this.reviewedUnconsumedIds = [];
+    this.reviewedConsumedIds = [];
+    this.reviewedUnconsumedIndex = new Map();
+    this.reviewedConsumedIndex = new Map();
     this.byHash = new Map();
     this.reviews = new Map(); // articleId -> [review]
     this.events = []; // audit trail
@@ -172,6 +208,7 @@ export class ArticleStore {
 
     for (const rec of await lines(COLLECTIONS.articles)) {
       if (!this.retainRawText) delete rec.rawText;
+      this.articleIndexById.set(rec.articleId, this.articleOrder.length);
       this.articles.set(rec.articleId, rec);
       this.articleOrder.push(rec.articleId);
       this.byHash.set(rec.contentHash, rec.articleId);
@@ -204,6 +241,59 @@ export class ArticleStore {
     }
     for (const rec of await lines(COLLECTIONS.contributions)) {
       this.contributions.push(rec);
+    }
+    this.#rebuildReviewedIndexes();
+  }
+
+  #removeReviewedCandidate(id) {
+    for (const [list, indexMap] of [
+      [this.reviewedUnconsumedIds, this.reviewedUnconsumedIndex],
+      [this.reviewedConsumedIds, this.reviewedConsumedIndex],
+    ]) {
+      const pos = indexMap.get(id);
+      if (pos === undefined) continue;
+      list.splice(pos, 1);
+      indexMap.delete(id);
+      for (let i = pos; i < list.length; i += 1) indexMap.set(list[i], i);
+    }
+  }
+
+  #insertReviewedCandidate(id, consumed) {
+    const list = consumed ? this.reviewedConsumedIds : this.reviewedUnconsumedIds;
+    const indexMap = consumed ? this.reviewedConsumedIndex : this.reviewedUnconsumedIndex;
+    if (indexMap.has(id)) return;
+    const order = this.articleIndexById.get(id);
+    if (order === undefined) return;
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((this.articleIndexById.get(list[mid]) ?? 0) < order) lo = mid + 1;
+      else hi = mid;
+    }
+    list.splice(lo, 0, id);
+    for (let i = lo; i < list.length; i += 1) indexMap.set(list[i], i);
+  }
+
+  #syncReviewedIndex(article) {
+    if (!article?.articleId) return;
+    this.#removeReviewedCandidate(article.articleId);
+    if (article.status === STATUS.REVIEWED) {
+      this.#insertReviewedCandidate(article.articleId, Boolean(article.consumedAt));
+    }
+  }
+
+  #rebuildReviewedIndexes() {
+    this.reviewedUnconsumedIds.length = 0;
+    this.reviewedConsumedIds.length = 0;
+    this.reviewedUnconsumedIndex.clear();
+    this.reviewedConsumedIndex.clear();
+    for (const id of this.articleOrder) {
+      const article = this.articles.get(id);
+      if (article?.status === STATUS.REVIEWED) {
+        if (article.consumedAt) this.#insertReviewedCandidate(id, true);
+        else this.#insertReviewedCandidate(id, false);
+      }
     }
   }
 
@@ -304,6 +394,8 @@ export class ArticleStore {
     const full = { at: new Date().toISOString(), ...rec };
     this.events.push(full);
     this.#applyEvent(full);
+    const article = this.articles.get(full.articleId);
+    if (article) this.#syncReviewedIndex(article);
     await this.#persist("events", full);
     return full;
   }
@@ -524,8 +616,10 @@ const rec = {
     const memoryRecord = this.retainRawText ? rec : { ...rec };
     if (!this.retainRawText) delete memoryRecord.rawText;
     this.articles.set(articleId, memoryRecord);
+    this.articleIndexById.set(articleId, this.articleOrder.length);
     this.articleOrder.push(articleId);
     this.byHash.set(hash, articleId);
+    this.#syncReviewedIndex(memoryRecord);
     await this.#persist("articles", rec);
     await this.#event({ type: "status", articleId, to: rec.status, actor: AUTHORITY.AUTOMATION, reason: reasons.join(",") || "ingested" });
     return { ...memoryRecord, deduped: false, ...(languageVerdict ? { languageVerdict } : {}) };
@@ -549,25 +643,52 @@ const rec = {
    * Paginated read with optional filters. Cursor is an articleId; filtering may
    * skip pages, which is acceptable for a prototype and flagged in the README.
    */
-  articlesPage({ after = null, limit = 100, status, importance, consumed, domain, replayOnly, trainableOnly = false, replayEligibleOnly = false, order = "asc" } = {}) {
-    // Insertion order is recency order (articles are appended as they are
-    // curated), so `order: "desc"` walks the tail first to surface the newest
-    // material. The cursor is the last id returned; the next page resumes on
-    // the adjacent index in the same direction, which keeps `after` stable
-    // under the same skips-and-continue filtering as the ascending default.
+  articlesPage({ after = null, limit = 100, status, importance, consumed, domain, replayOnly, trainableOnly = false, replayEligibleOnly = false, order = "asc", includeRawText = true } = {}) {
+    // Insertion order is recency order. The cursor is an articleId; index maps
+    // make resuming O(1) rather than scanning articleOrder with indexOf().
     const desc = order === "desc";
-    const total = this.articleOrder.length;
+    const indexed = status === STATUS.REVIEWED && (consumed === true || consumed === false);
+    const candidates = indexed
+      ? (consumed ? this.reviewedConsumedIds : this.reviewedUnconsumedIds)
+      : this.articleOrder;
+    const candidateIndex = indexed
+      ? (consumed ? this.reviewedConsumedIndex : this.reviewedUnconsumedIndex)
+      : this.articleIndexById;
+    const total = candidates.length;
     let i;
     if (!after) {
       i = desc ? total - 1 : 0;
+    } else if (candidateIndex.has(after)) {
+      const idx = candidateIndex.get(after);
+      i = desc ? idx - 1 : idx + 1;
     } else {
-      const idx = this.articleOrder.indexOf(after);
-      i = idx === -1 ? (desc ? total - 1 : 0) : desc ? idx - 1 : idx + 1;
+      // The cursor may have left this filtered view because status/consumption
+      // changed. Resume by insertion order rather than restarting at the head
+      // (which would duplicate a page), while unknown cursors still reset safely.
+      const targetOrder = this.articleIndexById.get(after);
+      if (targetOrder === undefined) {
+        i = desc ? total - 1 : 0;
+      } else {
+        // Lower bound: first candidate whose insertion order is >= target.
+        // The cursor itself is not a candidate here; ascending resumes at that
+        // lower bound, descending resumes immediately below it.
+        let lo = 0;
+        let hi = total;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          const midOrder = this.articleIndexById.get(candidates[mid]) ?? -1;
+          if (midOrder < targetOrder) lo = mid + 1;
+          else hi = mid;
+        }
+        i = desc ? lo - 1 : lo;
+      }
     }
     const items = [];
     let nextCursor = null;
     for (; i >= 0 && i < total && items.length < limit; i += desc ? -1 : 1) {
-      const rec = { ...this.articles.get(this.articleOrder[i]) };
+      const source = this.articles.get(candidates[i]);
+      if (!source) continue;
+      const rec = includeRawText ? { ...source } : projectArticle(source);
       if (status && rec.status !== status) continue;
       if (importance && rec.importance !== importance) continue;
       if (consumed !== undefined && Boolean(rec.consumedAt) !== consumed) continue;
@@ -586,8 +707,8 @@ const rec = {
     return { items, nextCursor: items.length ? nextCursor : null };
   }
 
-  trainablePage({ after = null, limit = 100 } = {}) {
-    return this.articlesPage({ after, limit, status: STATUS.REVIEWED, consumed: false, trainableOnly: true });
+  trainablePage({ after = null, limit = 100, includeRawText = true } = {}) {
+    return this.articlesPage({ after, limit, status: STATUS.REVIEWED, consumed: false, trainableOnly: true, includeRawText });
   }
 
   /**
@@ -598,8 +719,8 @@ const rec = {
     return this.articlesPage({ after, limit, replayEligibleOnly: true });
   }
 
-  reviewQueue({ after = null, limit = 100 } = {}) {
-    return this.articlesPage({ after, limit, status: STATUS.PENDING_REVIEW });
+  reviewQueue({ after = null, limit = 100, includeRawText = true } = {}) {
+    return this.articlesPage({ after, limit, status: STATUS.PENDING_REVIEW, includeRawText });
   }
 
   consumptionFor(articleId) {
@@ -1028,6 +1149,7 @@ const rec = {
       await this.#persist("consumption", rec);
       if (!article.consumedAt) article.consumedAt = rec.at;
       article.consumedRef = runId ?? article.consumedRef;
+      this.#syncReviewedIndex(article);
       consumed.push(rec);
     }
     return { consumed, skipped };
@@ -1425,6 +1547,11 @@ const rec = {
     for (const name of ["articles", "reviews", "events"]) await this.#reopen(name);
     this.articles.clear();
     this.articleOrder.length = 0;
+    this.articleIndexById.clear();
+    this.reviewedUnconsumedIds.length = 0;
+    this.reviewedConsumedIds.length = 0;
+    this.reviewedUnconsumedIndex.clear();
+    this.reviewedConsumedIndex.clear();
     this.byHash.clear();
     this.reviews.clear();
     this.events.length = 0;
@@ -1436,6 +1563,11 @@ const rec = {
     for (const name of ["articles", "reviews", "events"]) await this.#reopen(name);
     this.articles.clear();
     this.articleOrder.length = 0;
+    this.articleIndexById.clear();
+    this.reviewedUnconsumedIds.length = 0;
+    this.reviewedConsumedIds.length = 0;
+    this.reviewedUnconsumedIndex.clear();
+    this.reviewedConsumedIndex.clear();
     this.byHash.clear();
     this.reviews.clear();
     this.events.length = 0;
