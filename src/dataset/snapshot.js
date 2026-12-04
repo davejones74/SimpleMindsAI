@@ -796,10 +796,6 @@ export function collectRawTextRowsFromArticles(
     if (quality.decision !== "allow") return false;
     if (config.trainRequireMissionFocus && !isTrainingFocusEligible(article)) return false;
     if (config.trainRequireProseQuality && !isTrainingProseEligible({ sourceUrl: article.sourceUrl, title: article.title, text: sourceText })) return false;
-    // reuseEligible carries the shared content/language/prose screen used by the
-    // raw-text corpus path. Applying it before the target slice prevents an
-    // ineligible row from consuming a fresh slot.
-    if (!reuseEligible(article)) return false;
     return true;
   });
   const freshPool = freshEligible.slice(0, limit);
@@ -928,8 +924,9 @@ export function collectRawTextRowsFromArticles(
     stats.articlesExcluded += 1;
   };
 
-  const addPool = (pool, role, roleIds, kind) => {
+  const addPool = (pool, role, roleIds, kind, maxRows = Number.POSITIVE_INFINITY) => {
     for (const article of pool) {
+      if (kind === "fresh" && stats.fresh >= maxRows) break;
       const representative = mergeSourceRawText ? rawTextRepresentative.get(sourceKey(article)) : null;
       const suppressRawText = Boolean(representative && representative.articleId !== article.articleId);
       if (role !== "validation") {
@@ -1010,7 +1007,16 @@ export function collectRawTextRowsFromArticles(
     }
   };
 
-  addPool(freshPool, "train", freshArticleIds, "fresh");
+  // Continue through the full final filter pipeline until the requested
+  // number of fresh rows is actually selected. The intermediate freshPool is
+  // still used for replay sizing and common-line construction, but it cannot
+  // cap final selection: later candidates that survive language/min-length/
+  // dedupe checks must fill rejected early slots.
+  addPool(freshEligible, "train", freshArticleIds, "fresh", limit);
+  if (stats.strictFresh) {
+    stats.strictFresh.finalFreshArticles = freshArticleIds.length;
+    stats.strictFresh.finalEstimatedTokens = freshArticleIds.reduce((n, id) => n + estimateTokenCount(store.getArticle(id)?.text ?? ""), 0);
+  }
   addPool(retainedPool, "train", [], "retained");
   addPool(replayPool, "replay", replayArticleIds, "replay");
   addPool(validationPool, "validation", validationArticleIds, "validation");
