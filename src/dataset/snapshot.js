@@ -398,7 +398,6 @@ export function collectRowsFromArticles(
       }
       if (!nextCursor || nextCursor === cursor) break;
       cursor = nextCursor;
-      if (!consumed && !replayOnlyOnly && !priority && freshCandidates.length >= target * 8) break;
     }
 
     if (consumed || replayOnlyOnly) {
@@ -677,7 +676,6 @@ export function collectRowsFromArticles(
 
 function drainArticlePool(store, {
   consumed,
-  target,
   replayOnlyOnly = false,
   requireTrainable = false,
   preferUnexposed = null,
@@ -686,7 +684,7 @@ function drainArticlePool(store, {
   const fallback = [];
   const priority = preferUnexposed instanceof Set && preferUnexposed.size > 0 ? preferUnexposed : null;
   let cursor = null;
-  while ((priority ? preferred.length : fallback.length) < target) {
+  while (true) {
     const { items, nextCursor } = store.articlesPage({
       after: cursor,
       limit: 200,
@@ -698,14 +696,12 @@ function drainArticlePool(store, {
       if (requireTrainable && !isTrainable(article)) continue;
       if (priority && !priority.has(article.articleId)) preferred.push(article);
       else fallback.push(article);
-      if (priority && preferred.length >= target) break;
     }
     if (!nextCursor || nextCursor === cursor) break;
     cursor = nextCursor;
   }
-  if (!priority) return fallback.slice(0, target);
-  if (preferred.length >= target) return preferred.slice(0, target);
-  return [...preferred, ...fallback].slice(0, target);
+  if (!priority) return fallback;
+  return [...preferred, ...fallback];
 }
 
 /**
@@ -786,14 +782,27 @@ export function collectRawTextRowsFromArticles(
   for (const record of contributionRows) for (const id of record?.freshArticleIds ?? []) attemptedFreshIds.add(id);
   const rawFreshPool = drainArticlePool(store, {
     consumed: false,
-    target: limit,
     requireTrainable: true,
     preferUnexposed: historicallyExposed.size > 0 ? historicallyExposed : null,
   }).filter((a) => !attemptedFreshIds.has(a.articleId));
   const rawStrictDedupe = strictFreshOnly
     ? strictDedupeFreshArticles(rawFreshPool)
     : { selected: rawFreshPool, metrics: { duplicateArticleIds: 0, duplicateContentHashes: 0, duplicateCanonicalUrls: 0 } };
-  const freshPool = rawStrictDedupe.selected.slice(0, limit);
+  // Apply the same explicit content gates before slicing to the requested
+  // target. Rejected quality candidates must not consume the fresh budget.
+  const freshEligible = rawStrictDedupe.selected.filter((article) => {
+    const sourceText = article.text ?? article.rawText ?? "";
+    const quality = assessContentQuality({ url: article.sourceUrl ?? "", title: article.title ?? "", text: sourceText });
+    if (quality.decision !== "allow") return false;
+    if (config.trainRequireMissionFocus && !isTrainingFocusEligible(article)) return false;
+    if (config.trainRequireProseQuality && !isTrainingProseEligible({ sourceUrl: article.sourceUrl, title: article.title, text: sourceText })) return false;
+    // reuseEligible carries the shared content/language/prose screen used by the
+    // raw-text corpus path. Applying it before the target slice prevents an
+    // ineligible row from consuming a fresh slot.
+    if (!reuseEligible(article)) return false;
+    return true;
+  });
+  const freshPool = freshEligible.slice(0, limit);
   let retainedPool = [];
   let replayPool = [];
   let validationPool = [];

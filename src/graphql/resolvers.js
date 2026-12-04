@@ -2,6 +2,7 @@ import { collectRowsFromArticles, buildSnapshot } from "../dataset/snapshot.js";
 import { loadEvaluationSet, makeEvalGuard } from "../dataset/evaluation-set.js";
 import { isTrainable, normalizeImportance } from "../domain/article.js";
 import { config } from "../config.js";
+import { projectArticle } from "../storage/article-store.js";
 
 /**
  * GraphQL resolvers. Context: { store: ArticleStore, registry: RegistryStore }.
@@ -71,7 +72,7 @@ export const resolvers = {
     stats: (_, __, { store }) => store.getStats(),
     articles: (_, { after, limit, status, importance, consumed, domain }, { store }) =>
       store.articlesPage({ after, limit: boundArticleLimit(limit), status, importance: impToDomain(importance), consumed, domain, includeRawText: false }),
-    article: (_, { articleId }, { store }) => store.getArticle(articleId),
+    article: (_, { articleId }, { store }) => projectArticle(store.getArticle(articleId)),
     trainableArticles: (_, { after, limit }, { store }) => store.trainablePage({ after, limit: boundArticleLimit(limit), includeRawText: false }),
     reviewQueue: (_, { after, limit }, { store }) => store.reviewQueue({ after, limit: boundArticleLimit(limit), includeRawText: false }),
 
