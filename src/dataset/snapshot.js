@@ -11,7 +11,7 @@ import { assess as assessLanguage, detectLanguage } from "../domain/language.js"
 import { assessContentQuality, isContentEligible } from "../domain/content-quality.js";
 import { explainFocusText, LANGUAGE_MECHANICS_STRONG_TERMS, LANGUAGE_MECHANICS_WEAK_TERMS, LANGUAGE_MECHANICS_STRONG_PHRASES, COMMERCIAL_NEGATIVE_TERMS, COMMERCIAL_NEGATIVE_PHRASES, TECHNICAL_NEGATIVE_TERMS, TECHNICAL_NEGATIVE_PHRASES } from "../discovery/mission-profile.js";
 import { isTrainingProseEligible } from "../domain/training-prose.js";
-import { commonLinesFromCounts, corpusRowForArticle, countCorpusLines, normalizedCorpusLines } from "./corpus-text.js";
+import { commonLinesFromCounts, corpusRowForArticle, countCorpusLines } from "./corpus-text.js";
 import { applyDiversityCaps, computeCorpusDiversity } from "./diversity.js";
 import { normalizeSourceUrl } from "./partition.js";
 import { canonicalSourceUrl, captureIdentity, isArchiveCapture, originalSourceUrl, publisherIdentity, sourcePublisher } from "./source-identity.js";
@@ -814,10 +814,10 @@ export function collectRawTextRowsFromArticles(
         return { ok: false, reasons };
       }
     }
-    const { row, selected, gate } = corpusRowForArticle(article, {
+    const evaluateRow = (lines) => corpusRowForArticle(article, {
       mode: corpusMode,
       corpusRole: role,
-      commonLines,
+      commonLines: lines,
       minChars,
       minSentenceRatio,
       suppressRawText,
@@ -825,6 +825,17 @@ export function collectRawTextRowsFromArticles(
       languageMinConfidence,
       languageUnknownPolicy,
     });
+    let evaluation = evaluateRow(commonLines);
+    // Common-line cleaning is a hygiene transform, not permission to erase a
+    // candidate below the minimum training length. If cleaning would make the
+    // raw text too short while the uncleaned raw text is substantive, retain the
+    // original raw text and let the normal quality/language gates decide. This
+    // prevents corpus-level state from manufacturing an empty row.
+    const cleanedMinLength = evaluation.selected.source === "rawText" ? minChars : 20;
+    if (commonLines.size > 0 && (!evaluation.row.text || evaluation.row.text.length < cleanedMinLength)) {
+      evaluation = evaluateRow(new Set());
+    }
+    const { row, selected, gate } = evaluation;
     if (gate.decision === "reject") {
       reasons.push(`curation:${gate.gate ?? "unknown"}`);
       return { ok: false, reasons };
@@ -910,48 +921,26 @@ export function collectRawTextRowsFromArticles(
     }
   }
 
-  const sourceKey = (article) => article.fetchedContentHash || normalizeSourceUrl(article.sourceUrl) || article.articleId;
+  const sourceKey = (article) => canonicalSourceUrl(article) || captureIdentity(article) || article.articleId;
   // Common lines are a corpus-level statistic over the complete prefiltered
   // candidate population, not a provisional selection state. They are computed
   // once and do not change based on which candidates later survive selection.
-  // Re-crawled or re-segmented copies of one document must contribute only once:
-  // otherwise their shared body can cross the common-line threshold by itself
-  // and erase every substantive row before normal content-hash deduplication.
-  // A document is a near-duplicate contributor only when repeated lines dominate
-  // its cleaned-line character mass; otherwise genuinely different pages that
-  // merely share site boilerplate must both count toward the threshold.
-  const commonLineDuplicateCoverage = 0.7;
+  // Document identity is the canonical source URL/capture identity: re-crawled
+  // or re-segmented copies of one source contribute to this state once, while
+  // different source URLs remain distinct documents even when their text is
+  // similar. Final row deduplication still runs by selected content hash.
   const candidatePools = [...freshEligible, ...retainedPool, ...replayPool, ...validationPool];
-  const commonLineCounts = countCorpusLines(candidatePools);
-  const commonLineSignatures = new Set();
   const commonLineDocuments = [];
+  const commonLineSources = new Set();
   for (const article of candidatePools) {
     const rawText = typeof article.rawText === "string" ? article.rawText : "";
     if (!rawText.trim()) continue;
-    const lines = normalizedCorpusLines(rawText);
-    if (!lines.size) continue;
-    let totalChars = 0;
-    let repeatedChars = 0;
-    const repeatedLines = [];
-    for (const line of lines) {
-      totalChars += line.length;
-      if ((commonLineCounts.get(line) ?? 0) >= 2) {
-        repeatedChars += line.length;
-        repeatedLines.push(line);
-      }
-    }
-    const repeatedCoverage = totalChars ? repeatedChars / totalChars : 0;
-    const signature = repeatedLines.length && repeatedCoverage >= commonLineDuplicateCoverage
-      ? `lines:${contentHash(repeatedLines.sort().join("\n"))}`
-      : `raw:${contentHash(rawText)}`;
-    if (commonLineSignatures.has(signature)) {
-      for (const line of lines) commonLineCounts.set(line, (commonLineCounts.get(line) ?? 1) - 1);
-      continue;
-    }
-    commonLineSignatures.add(signature);
+    const source = sourceKey(article);
+    if (commonLineSources.has(source)) continue;
+    commonLineSources.add(source);
     commonLineDocuments.push(article);
   }
-  const commonLines = commonLinesFromCounts(commonLineCounts, { threshold: commonLineDocs });
+  const commonLines = commonLinesFromCounts(countCorpusLines(commonLineDocuments), { threshold: commonLineDocs });
   // Diagnostic population only: candidates that pass final text/language/gate
   // checks under common-line state before source suppression or content-hash
   // deduplication. It does not drive state or selection.

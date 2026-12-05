@@ -227,7 +227,7 @@ test("raw-text selection refills after final minimum-length rejection", async ()
   }
 });
 
-test("raw-text common lines use the complete candidate population, not a target-sized prefix", async () => {
+test("raw-text common lines use the complete candidate population and protect short survivors", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sma-raw-common-line-"));
   const store = await ArticleStore.open(dir);
   try {
@@ -248,7 +248,7 @@ test("raw-text common lines use the complete candidate population, not a target-
       sourceUrl: "https://example.org/common-line-late",
     });
     const out = collectRawTextRowsFromArticles(store, {
-      limit: 1,
+      limit: 2,
       includeConsumed: false,
       replayPercent: 0,
       validationBlocks: 0,
@@ -258,16 +258,18 @@ test("raw-text common lines use the complete candidate population, not a target-
       corpusMode: "raw-text",
       commonLineDocs: 2,
     });
-    assert.deepEqual(out.freshArticleIds, [late]);
-    assert.equal(out.rows.length, 1);
-    assert.equal(out.rows[0].articleId, late);
-    assert.equal(out.rows[0].corpusTextSource, "rawText");
-    assert.equal(out.rows[0].text.includes(commonLine), false);
-    assert.ok(!out.freshArticleIds.includes(early));
-    assert.ok((out.stats.excludedByReason?.short ?? 0) >= 1);
+    assert.deepEqual(out.freshArticleIds, [early, late]);
+    assert.equal(out.rows.length, 2);
+    const earlyRow = out.rows.find((row) => row.articleId === early);
+    const lateRow = out.rows.find((row) => row.articleId === late);
+    assert.equal(earlyRow.corpusTextSource, "rawText");
+    assert.equal(earlyRow.text.includes(commonLine), true);
+    assert.equal(lateRow.corpusTextSource, "rawText");
+    assert.equal(lateRow.text.includes(commonLine), false);
     assert.equal(out.stats.candidatesExamined, 2);
-    assert.equal(out.stats.finalTextEligible, 1);
+    assert.equal(out.stats.finalTextEligible, 2);
     assert.equal(out.stats.articlesConsidered, 2);
+    assert.equal(out.stats.commonLineDocuments, 2);
   } finally {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -451,23 +453,21 @@ test("raw-text selection exhausts available candidates deterministically", async
   }
 });
 
-test("common-line state cannot let a final-rejected candidate suppress a same-source replacement", async () => {
+test("common-line state cannot let a final-rejected candidate suppress another source's replacement", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sma-raw-state-replacement-"));
   const store = await ArticleStore.open(dir);
   try {
     const sharedRaw = sharedBoilerplateLines.join("\n");
     const frenchRaw = "Ceci est un texte français avec des phrases complètes et beaucoup de mots pour être détecté comme non anglais. ".repeat(12);
-    const englishRaw = variedEnglishLines.join("\n");
-    const sourceUrl = "https://en.wikipedia.org/wiki/Shared_state_replacement";
     const early = await seedArticle(store, {
       text: "Short note A",
       rawText: `${sharedRaw}\n${frenchRaw}`,
-      sourceUrl,
+      sourceUrl: "https://example.org/state-replacement-french",
     });
     const late = await seedArticle(store, {
       text: "Short note B",
-      rawText: `${sharedRaw}\n${englishRaw}`,
-      sourceUrl,
+      rawText: sharedRaw,
+      sourceUrl: "https://example.org/state-replacement-english",
     });
     const options = {
       limit: 1,
@@ -488,19 +488,20 @@ test("common-line state cannot let a final-rejected candidate suppress a same-so
     assert.equal(first.rows[0].articleId, late);
     assert.equal(first.rows[0].corpusTextSource, "rawText");
     assert.equal(first.rows[0].rawTextSuppressed, false);
-    assert.match(first.rows[0].text, /Coastal engineers designed sturdy breakwaters/);
+    assert.match(first.rows[0].text, /The museum archive describes early trade routes/);
     assert.ok(!first.freshArticleIds.includes(early));
     assert.ok((first.stats.excludedByReason?.["curation:language"] ?? 0) >= 1);
     assert.equal(first.stats.finalTextEligible, 1);
     assert.equal(first.stats.candidatesExamined, 2);
     assert.equal(first.stats.articlesConsidered, 2);
+    assert.equal(first.stats.commonLineDocuments, 2);
   } finally {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a same-source candidate that becomes too short after cleaning cannot block its replacement", async () => {
+test("a candidate that would become too short after cleaning is retained instead of blocking a replacement", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sma-raw-state-short-"));
   const store = await ArticleStore.open(dir);
   try {
@@ -510,19 +511,18 @@ test("a same-source candidate that becomes too short after cleaning cannot block
         `Supporting detail ${i} describes a distinct medieval trade route and its local economy in measured terms.`,
       ),
     ].join("\n");
-    const sourceUrl = "https://example.org/shared-short-replacement";
     const early = await seedArticle(store, {
       text: "Short note A",
       rawText: earlyRaw,
-      sourceUrl,
+      sourceUrl: "https://example.org/short-replacement-a",
     });
     const late = await seedArticle(store, {
       text: `${prose}${prose} Short replacement article.`,
       rawText: `${commonLine}\n${prose}${prose} Short replacement article.`,
-      sourceUrl,
+      sourceUrl: "https://example.org/short-replacement-b",
     });
     const out = collectRawTextRowsFromArticles(store, {
-      limit: 1,
+      limit: 2,
       includeConsumed: false,
       replayPercent: 0,
       validationBlocks: 0,
@@ -532,14 +532,15 @@ test("a same-source candidate that becomes too short after cleaning cannot block
       corpusMode: "raw-text",
       commonLineDocs: 2,
     });
-    assert.deepEqual(out.freshArticleIds, [late]);
-    assert.equal(out.rows.length, 1);
-    assert.equal(out.rows[0].articleId, late);
-    assert.equal(out.rows[0].corpusTextSource, "rawText");
-    assert.equal(out.rows[0].rawTextSuppressed, false);
-    assert.ok(!out.freshArticleIds.includes(early));
-    assert.ok((out.stats.excludedByReason?.short ?? 0) >= 1);
-    assert.equal(out.stats.finalTextEligible, 1);
+    assert.deepEqual(out.freshArticleIds, [early, late]);
+    assert.equal(out.rows.length, 2);
+    const earlyRow = out.rows.find((row) => row.articleId === early);
+    const lateRow = out.rows.find((row) => row.articleId === late);
+    assert.equal(earlyRow.corpusTextSource, "rawText");
+    assert.equal(earlyRow.text.includes(commonLine), true);
+    assert.equal(lateRow.corpusTextSource, "rawText");
+    assert.equal(lateRow.text.includes(commonLine), false);
+    assert.equal(out.stats.finalTextEligible, 2);
   } finally {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -697,7 +698,7 @@ test("same-source raw representation is deterministic across insertion order", a
   }
 });
 
-test("identical raw documents contribute only once to the common-line threshold", async () => {
+test("identical raw documents cannot erase the corpus through the common-line threshold", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "sma-raw-common-line-duplicates-"));
   const store = await ArticleStore.open(dir);
   try {
@@ -728,7 +729,7 @@ test("identical raw documents contribute only once to the common-line threshold"
     assert.ok(ids.includes(out.freshArticleIds[0]));
     assert.equal(out.rows[0].corpusTextSource, "rawText");
     assert.equal(out.stats.deduplicatedArticles, 9);
-    assert.equal(out.stats.commonLineDocuments, 1);
+    assert.equal(out.stats.commonLineDocuments, 10);
     assert.equal(out.stats.excludedByReason?.short ?? 0, 0);
   } finally {
     await store.close();
@@ -736,7 +737,7 @@ test("identical raw documents contribute only once to the common-line threshold"
   }
 });
 
-test("near-duplicate re-crawled raw documents contribute once to common-line state", async () => {
+test("source identity controls common-line contribution for re-crawled raw documents", async () => {
   const run = async (sameSource) => {
     const dir = mkdtempSync(path.join(tmpdir(), `sma-raw-near-duplicate-${sameSource}-`));
     const store = await ArticleStore.open(dir);
@@ -748,7 +749,7 @@ test("near-duplicate re-crawled raw documents contribute once to common-line sta
       for (let i = 0; i < 10; i += 1) {
         ids.push(await seedArticle(store, {
           text: `Short note ${i}`,
-          rawText: `${body}\nRetrieved on day ${i} by crawler build ${i}.`,
+          rawText: `${body}\nRetrieved on day ${i} by automated crawler build ${i} during archive refresh.`,
           sourceUrl: sameSource
             ? "https://example.org/near-duplicate-shared-source"
             : `https://example.org/near-duplicate-source/${i}`,
@@ -781,11 +782,11 @@ test("near-duplicate re-crawled raw documents contribute once to common-line sta
   assert.equal(shared.out.stats.excludedByReason?.short ?? 0, 9);
 
   const distinct = await run(false);
-  assert.equal(distinct.out.rows.length, 1);
-  assert.equal(distinct.out.freshArticleIds.length, 1);
-  assert.equal(distinct.out.rows[0].corpusTextSource, "rawText");
-  assert.match(distinct.out.rows[0].text, /Steam engines convert heat/);
-  assert.equal(distinct.out.stats.commonLineDocuments, 1);
-  assert.equal(distinct.out.stats.deduplicatedArticles, 9);
+  assert.equal(distinct.out.rows.length, 10);
+  assert.equal(distinct.out.freshArticleIds.length, 10);
+  assert.ok(distinct.out.rows.every((row) => row.corpusTextSource === "rawText"));
+  assert.ok(distinct.out.rows.every((row) => /Steam engines convert heat/.test(row.text)));
+  assert.equal(distinct.out.stats.commonLineDocuments, 10);
+  assert.equal(distinct.out.stats.deduplicatedArticles, 0);
   assert.equal(distinct.out.stats.excludedByReason?.short ?? 0, 0);
 });
