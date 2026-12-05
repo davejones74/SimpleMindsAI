@@ -11,7 +11,7 @@ import { assess as assessLanguage, detectLanguage } from "../domain/language.js"
 import { assessContentQuality, isContentEligible } from "../domain/content-quality.js";
 import { explainFocusText, LANGUAGE_MECHANICS_STRONG_TERMS, LANGUAGE_MECHANICS_WEAK_TERMS, LANGUAGE_MECHANICS_STRONG_PHRASES, COMMERCIAL_NEGATIVE_TERMS, COMMERCIAL_NEGATIVE_PHRASES, TECHNICAL_NEGATIVE_TERMS, TECHNICAL_NEGATIVE_PHRASES } from "../discovery/mission-profile.js";
 import { isTrainingProseEligible } from "../domain/training-prose.js";
-import { buildCommonLines, corpusRowForArticle, corpusTextForArticle } from "./corpus-text.js";
+import { buildCommonLines, corpusRowForArticle } from "./corpus-text.js";
 import { applyDiversityCaps, computeCorpusDiversity } from "./diversity.js";
 import { normalizeSourceUrl } from "./partition.js";
 import { canonicalSourceUrl, captureIdentity, isArchiveCapture, originalSourceUrl, publisherIdentity, sourcePublisher } from "./source-identity.js";
@@ -327,6 +327,7 @@ export function collectRowsFromArticles(
       corpusMode,
       deferValidationPartition,
       historicalArticleIds: historicallyExposed,
+      evalGuard,
       strictFreshOnly,
     });
   }
@@ -769,6 +770,7 @@ export function collectRawTextRowsFromArticles(
     maxPublisherTokenShare = config.trainMaxPublisherTokenShare,
     mergeSourceRawText = config.trainMergeSourceRawText,
     historicalArticleIds = null,
+    evalGuard = null,
     strictFreshOnly = false,
   } = {},
 ) {
@@ -851,20 +853,6 @@ export function collectRawTextRowsFromArticles(
     return true;
   });
 
-  // Provisional population for common-line/source-representative state. It is
-  // built from the complete prefiltered candidate population and applies the
-  // complete final checks with empty line/representative state, so candidates
-  // rejected by language/min-length/dedupe cannot pollute later candidates'
-  // corpus-cleaning state.
-  const provisionalFresh = [];
-  const provisionalHashes = new Set();
-  for (const article of freshEligible) {
-    const prepared = evaluateRawCandidate(article);
-    if (!prepared.ok || provisionalHashes.has(prepared.row.contentHash)) continue;
-    provisionalHashes.add(prepared.row.contentHash);
-    provisionalFresh.push(article);
-  }
-
   // Kept as the replay-budget seed only. It is deliberately NOT used for
   // common-line or representative-source construction.
   const freshPool = freshEligible.slice(0, limit);
@@ -922,25 +910,24 @@ export function collectRawTextRowsFromArticles(
     }
   }
 
-  const allPools = [...provisionalFresh, ...retainedPool, ...replayPool, ...validationPool];
-  const commonLines = buildCommonLines(allPools, { threshold: commonLineDocs });
   const sourceKey = (article) => article.fetchedContentHash || normalizeSourceUrl(article.sourceUrl) || article.articleId;
-  // One representative full-text row per original source. Other curated chunks
-  // from that source remain useful as fallback text, but must not each embed a
-  // second full copy of the same raw article.
-  const rawTextRepresentative = new Map();
-  if (mergeSourceRawText) {
-    for (const article of allPools) {
-      const key = sourceKey(article);
-      const selected = corpusTextForArticle(article, { mode: "raw-text", commonLines, minChars, minSentenceRatio });
-      const score = selected.source === "rawText" ? selected.chars : -1;
-      const current = rawTextRepresentative.get(key);
-      if (!current || score > current.score) {
-        rawTextRepresentative.set(key, { articleId: article.articleId, score });
-      }
-    }
+  // Common lines are a corpus-level statistic over the complete prefiltered
+  // candidate population, not a provisional selection state. They are computed
+  // once and do not change based on which candidates later survive selection.
+  const candidatePools = [...freshEligible, ...retainedPool, ...replayPool, ...validationPool];
+  const commonLines = buildCommonLines(candidatePools, { threshold: commonLineDocs });
+  // Diagnostic population only: candidates that pass final text/language/gate
+  // checks under common-line state before source suppression or content-hash
+  // deduplication. It does not drive state or selection.
+  let finalTextEligible = 0;
+  for (const article of freshEligible) {
+    if (evaluateRawCandidate(article, { commonLines }).ok) finalTextEligible += 1;
   }
-  const consideredSources = new Set(allPools.map(sourceKey));
+  // A source gains a full-text representative only when one of its candidates
+  // actually produces a selected raw-text row under the final rules. Rejected,
+  // deduplicated and provenance-only candidates never become representatives.
+  const representedRawSources = new Set();
+  const consideredSources = new Set(candidatePools.map(sourceKey));
   const includedSources = new Set();
   const byHash = new Map();
   let rows = [];
@@ -966,9 +953,9 @@ export function collectRawTextRowsFromArticles(
     validation: 0,
     estimatedReplayShare: 0,
     corpusMode,
-    articlesConsidered: allPools.length,
+    articlesConsidered: candidatePools.length,
     candidatesExamined: freshEligible.length,
-    provisionalEligible: provisionalFresh.length,
+    finalTextEligible,
     articlesIncluded: 0,
     articlesExcluded: 0,
     excludedByReason: {},
@@ -998,8 +985,8 @@ export function collectRawTextRowsFromArticles(
   const addPool = (pool, role, roleIds, kind, maxRows = Number.POSITIVE_INFINITY) => {
     for (const article of pool) {
       if (kind === "fresh" && stats.fresh >= maxRows) break;
-      const representative = mergeSourceRawText ? rawTextRepresentative.get(sourceKey(article)) : null;
-      const suppressRawText = Boolean(representative && representative.articleId !== article.articleId);
+      const source = sourceKey(article);
+      const suppressRawText = Boolean(mergeSourceRawText && representedRawSources.has(source));
       const prepared = evaluateRawCandidate(article, { role, commonLines, suppressRawText });
       if (!prepared.ok) {
         for (const reason of prepared.reasons) bump(reason);
@@ -1015,17 +1002,17 @@ export function collectRawTextRowsFromArticles(
         }
         existing.sourceArticleIds = existing.sourceArticleIds ?? [existing.articleId];
         if (!existing.sourceArticleIds.includes(article.articleId)) existing.sourceArticleIds.push(article.articleId);
-        // Fresh membership means final selected-row membership. Duplicate
-        // source provenance stays on the row's sourceArticleIds; it must not
-        // enter freshArticleIds and be consumed/deferred as if it had a row.
-        if (kind !== "fresh") roleIds.push(article.articleId);
+        // Role-ID collections describe actual selected rows only. Duplicate
+        // provenance stays on the row's sourceArticleIds and must not be
+        // consumed, deferred, or counted as if it had its own row.
         stats.deduplicatedArticles += 1;
         continue;
       }
       byHash.set(row.contentHash, row);
       rows.push(row);
       roleIds.push(article.articleId);
-      includedSources.add(sourceKey(article));
+      if (mergeSourceRawText && selected.source === "rawText") representedRawSources.add(source);
+      includedSources.add(source);
       stats.articlesIncluded += 1;
       if (selected.source === "rawText") stats.rawTextRows += 1;
       else stats.fallbackRows += 1;
@@ -1050,8 +1037,9 @@ export function collectRawTextRowsFromArticles(
   // Continue through the full final filter pipeline until the requested
   // number of fresh rows is actually selected. The intermediate freshPool is
   // still used for replay sizing, but it cannot cap final selection or shape
-  // common-line/representative state: later candidates that survive language/
-  // min-length/dedupe checks must fill rejected early slots.
+  // common-line/representative state. A source representative is recorded only
+  // after one of its candidates actually contributes a selected raw-text row,
+  // so rejected or provenance-only candidates never suppress later candidates.
   addPool(freshEligible, "train", freshArticleIds, "fresh", limit);
   if (stats.strictFresh) {
     stats.strictFresh.finalFreshArticles = freshArticleIds.length;
