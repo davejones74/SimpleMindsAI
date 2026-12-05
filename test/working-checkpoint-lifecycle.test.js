@@ -998,3 +998,155 @@ test("pending approval resumes after an interruption after publication without r
     await registry.close();
   });
 });
+
+test("evaluation-only post-pending bookkeeping failure preserves the pending candidate", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const originalModelEvent = registry.modelEvent.bind(registry);
+    registry.modelEvent = async (modelId, event) => {
+      if (event?.status === "candidate") throw new Error("injected failure after pending manifest");
+      return originalModelEvent(modelId, event);
+    };
+    let out;
+    try {
+      out = await executeFullRun({
+        registry,
+        options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+        deps: {
+          store,
+          trainer: fake.trainer,
+          evaluateLoss: fake.evaluateLoss,
+          setActive,
+          evalSeed: async () => [
+            { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+            { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+          ],
+        },
+        logger: { log() {}, warn() {}, error() {} },
+      });
+    } finally {
+      registry.modelEvent = originalModelEvent;
+    }
+    assert.equal(out.run.status, "pending-decision");
+    assert.equal(fake.calls.publish.length, 0, "post-pending failure must not publish");
+    assert.equal(fake.calls.activate.length, 0, "post-pending failure must not activate");
+    assert.equal(store.getStats().uniqueConsumed, 0, "post-pending failure must not consume");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("generic recovery never auto-promotes an evaluation-only pre-pending crash window", async () => {
+  const snapshots = tmp();
+  const manifestPath = path.join(snapshots, "run-window-manifest.json");
+  writeFileSync(manifestPath, JSON.stringify({
+    runId: "run-window",
+    evaluationOnly: true,
+    decision: "promoted",
+    status: "running",
+    consumed: false,
+    settled: false,
+    resultVersion: "v2052",
+    snapshotArticleIds: ["a1"],
+    freshArticleIds: ["a1"],
+  }, null, 2) + "\n");
+  const calls = { publish: [], activate: [], consume: [] };
+  const registry = await RegistryStore.open(tmp());
+  const recovered = await recoverPendingPromotions({
+    registry,
+    trainer: {
+      publishCandidate: async (version) => { calls.publish.push(version); return { version }; },
+      discardCandidate: async () => ({ discarded: true }),
+    },
+    store: {
+      markConsumed: async (ids) => { calls.consume.push(ids); return { consumed: ids, skipped: [] }; },
+      deferArticles: async () => ({ deferred: [], retired: [], skipped: [] }),
+    },
+    setActive: async (version) => { calls.activate.push(version); return { version }; },
+    options: { paths: { snapshots, models: tmp() } },
+    logger: { error() {}, log() {} },
+  });
+  assert.deepEqual(recovered, []);
+  assert.deepEqual(calls.publish, [], "generic recovery must not publish an evaluation-only candidate");
+  assert.deepEqual(calls.activate, [], "generic recovery must not activate an evaluation-only candidate");
+  assert.deepEqual(calls.consume, [], "generic recovery must not consume an evaluation-only candidate");
+  await registry.close();
+});
+
+test("approval refuses changed evaluation identities and repeated rejection is idempotent", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const evalFile = pending.pendingCandidate.evaluationSetFile;
+    const original = readFileSync(evalFile);
+    writeFileSync(evalFile, original + "\n");
+    try {
+      await assert.rejects(
+        approvePendingCandidate({
+          registry,
+          store,
+          trainer: fake.trainer,
+          runId: out.run.runId,
+          expected: { pendingDecisionHash: out.pendingDecisionHash },
+          options,
+          setActive,
+          logger: { error() {}, log() {} },
+        }),
+        /evaluation set changed/i,
+      );
+    } finally {
+      writeFileSync(evalFile, original);
+    }
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+
+    const rejected = await rejectPendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected: { pendingDecisionHash: out.pendingDecisionHash },
+      reason: "operator rejected after evidence review",
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(rejected.rejected, true);
+    const again = await rejectPendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected: { pendingDecisionHash: out.pendingDecisionHash },
+      reason: "operator rejected after evidence review",
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(again.alreadyRejected, true);
+    assert.equal(again.manifest.settled, true);
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    await store.close();
+    await registry.close();
+  });
+});

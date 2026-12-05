@@ -1,5 +1,5 @@
 import path from "node:path";
-import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdir, writeFile, readFile, readdir, rename } from "node:fs/promises";
 import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { config } from "../config.js";
 import { createHash } from "node:crypto";
@@ -76,7 +76,9 @@ function sha256File(filePath) {
 /** Persist the run manifest as JSON for crash recovery and audit. */
 async function persistManifest(manifestPath, manifest) {
   await mkdir(path.dirname(manifestPath), { recursive: true });
-  await writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  const tmp = `${manifestPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  await writeFile(tmp, JSON.stringify(manifest, null, 2), "utf8");
+  await rename(tmp, manifestPath);
 }
 
 /** Read the run manifest if it exists; return null when absent. */
@@ -172,7 +174,6 @@ function hashJson(value) {
 function isPendingEvaluationManifest(m) {
   return (
     m?.evaluationOnly === true &&
-    m.consumed !== true &&
     m.settled !== true &&
     (m.status === PENDING_DECISION_STATUS || m.approvalStarted === true)
   );
@@ -242,7 +243,7 @@ function assertExpectedPendingIdentity(manifest, expected = {}) {
   return pending;
 }
 
-async function assertPendingDataStillIntact({ registry, manifest, pending, store, trainer, evalDir }) {
+async function assertPendingDataStillIntact({ registry, manifest, pending, store, trainer, evalDir, validationBanksDir }) {
   const fail = (code, message) => {
     const err = new Error(message);
     err.code = code;
@@ -266,6 +267,38 @@ async function assertPendingDataStillIntact({ registry, manifest, pending, store
     path.join(evalDir ?? config.paths.evaluation, `${config.evalDatasetId}.jsonl`);
   if (!existsSync(evalFile) || computeFileHash(evalFile) !== pending.evaluationSetHash) {
     fail("PENDING_EVALUATION_SET_CHANGED", "frozen evaluation set changed after the candidate was evaluated");
+  }
+  if (pending.broadEvaluationSetFile) {
+    if (!existsSync(pending.broadEvaluationSetFile) ||
+        computeFileHash(pending.broadEvaluationSetFile) !== pending.broadEvaluationSetHash) {
+      fail("PENDING_BROAD_EVAL_SET_CHANGED", "broad evaluation set changed after the candidate was evaluated");
+    }
+  }
+  for (const [datasetId, file] of Object.entries(pending.freshEvaluationSetFiles ?? {})) {
+    if (!existsSync(file) || computeFileHash(file) !== pending.freshEvaluationSetHashes?.[datasetId]) {
+      fail("PENDING_FRESH_EVAL_SET_CHANGED", `fresh evaluation set ${datasetId} changed after the candidate was evaluated`);
+    }
+  }
+  if (pending.validationBank?.bankVersion) {
+    let currentBank = null;
+    try {
+      currentBank = loadActiveValidationBank({ dir: validationBanksDir ?? config.paths.validationBanks });
+    } catch {
+      currentBank = null;
+    }
+    const current = currentBank?.manifest ?? null;
+    if (!current ||
+        current.bankVersion !== pending.validationBank.bankVersion ||
+        (pending.validationBank.manifestHash && current.manifestHash !== pending.validationBank.manifestHash) ||
+        (pending.validationBank.contentHash && current.contentHash !== pending.validationBank.contentHash)) {
+      fail("PENDING_VALIDATION_BANK_CHANGED", "active validation bank changed after the candidate was evaluated");
+    }
+  }
+  if (pending.partitionAssignment?.file) {
+    if (!existsSync(pending.partitionAssignment.file) ||
+        computeFileHash(pending.partitionAssignment.file) !== pending.partitionAssignment.hash) {
+      fail("PENDING_PARTITION_CHANGED", "validation partition assignment changed after the candidate was evaluated");
+    }
   }
   const active = await trainer.resolveBaseline();
   if (active?.version !== pending.activeVersion) {
@@ -1629,6 +1662,7 @@ export async function executeFullRun({
         : null,
       snapshotArticleIds: snapshot.rows.map((r) => r.articleId),
       freshArticleIds: snapshot.manifest.freshArticleIds ?? [],
+      evaluationOnly: Boolean(evaluationOnly),
       strictFreshOnly,
       strictSelection: corpusStats?.strictFresh ?? null,
       strictSnapshot: corpusStats?.strictSnapshot ?? null,
@@ -2290,8 +2324,10 @@ export async function executeFullRun({
         snapshotFileHash: computeFileHash(snapshot.manifest.file),
         evaluationSetFile: evalSet.file,
         evaluationSetHash: computeFileHash(evalSet.file),
+        broadEvaluationSetFile: broadEvalSet?.file ?? null,
         broadEvaluationSetHash: broadEvalSet ? computeFileHash(broadEvalSet.file) : null,
         freshEvaluationSetHashes: freshEvalSetHashes,
+        freshEvaluationSetFiles: Object.fromEntries(freshEvalResults.map((item) => [item.datasetId, item.set.file])),
         validationBank: validationBank?.manifest
           ? {
               bankVersion: validationBank.manifest.bankVersion ?? null,
@@ -2305,6 +2341,12 @@ export async function executeFullRun({
               policyVersion: partition.policyVersion,
               clusterPolicyVersion: partition.clusterPolicyVersion,
               splitHash: partition.splitHash,
+            }
+          : null,
+        partitionAssignment: snapshot.manifest.partition
+          ? {
+              file: snapshot.manifest.partition.assignmentFile ?? null,
+              hash: snapshot.manifest.partition.assignmentFileHash ?? null,
             }
           : null,
         freshArticleIds: [...(snapshot.manifest.freshArticleIds ?? [])],
@@ -2765,7 +2807,38 @@ export async function executeFullRun({
         manifestPath =
           manifestPath ?? path.join(options.paths?.snapshots ?? config.paths.snapshots, `${runId}-manifest.json`);
         const savedManifest = await readManifest(manifestPath);
-        if (savedManifest && savedManifest.decision === "promoted" && savedManifest.consumed === false) {
+        if (savedManifest?.evaluationOnly === true) {
+          if (savedManifest.pendingCandidate) {
+            const preserved = await updateManifest(manifestPath, savedManifest, {
+              status: PENDING_DECISION_STATUS,
+              error: err.message,
+              settled: false,
+            });
+            const currentRun = registry.getRun(runId);
+            if (!currentRun || currentRun.status !== PENDING_DECISION_STATUS) {
+              await registry.completeRun(runId, {
+                status: PENDING_DECISION_STATUS,
+                promotionStatus: "pending-approval",
+                note: `evaluation-only pending candidate preserved after run error: ${err.message}`,
+              });
+            }
+            logger?.warn?.(`[lifecycle] preserved pending evaluation-only candidate for ${runId}: ${err.message}`);
+            return {
+              decision,
+              baseline: baselineResult,
+              candidate: candidateResult,
+              snapshot,
+              run: registry.getRun(runId),
+              pendingCandidate: preserved.pendingCandidate,
+              pendingDecisionHash: preserved.pendingDecisionHash,
+            };
+          }
+          if (producedStage(trainingResult, stagingSupported) && trainingResult?.version) {
+            await discardRejected(t, trainingResult.version, runId, options, logger);
+          }
+          // A crash before the pending descriptor exists must still not be
+          // treated as an ordinary promotion. Fall through to failure bookkeeping.
+        } else if (savedManifest && savedManifest.decision === "promoted" && savedManifest.consumed === false) {
           await completePromotion({
             runId,
             savedManifest,
@@ -3170,6 +3243,7 @@ export async function approvePendingCandidate({
         store,
         trainer: t,
         evalDir: options.paths?.evaluation,
+        validationBanksDir: options.paths?.validationBanks ?? config.paths.validationBanks,
       });
       manifest = await updateManifest(manifestPath, manifest, {
         approvalStarted: true,
@@ -3258,6 +3332,9 @@ export async function rejectPendingCandidate({
       throw err;
     }
     const pending = assertExpectedPendingIdentity(manifest, expected);
+    if (manifest.status === "pending-rejected" && manifest.operatorDecision === "rejected" && manifest.settled === true) {
+      return { rejected: true, alreadyRejected: true, runId, pendingCandidate: pending, manifest };
+    }
     if (manifest.consumed === true || manifest.settled === true) {
       const err = new Error(`run ${runId} is already settled and cannot be rejected`);
       err.code = "PENDING_CANDIDATE_ALREADY_SETTLED";
@@ -3283,6 +3360,7 @@ export async function rejectPendingCandidate({
       store,
       trainer: t,
       evalDir: options.paths?.evaluation,
+      validationBanksDir: options.paths?.validationBanks ?? config.paths.validationBanks,
     });
     await discardRejected(t, pending.candidateVersion, runId, options, logger);
     if (typeof store.deferArticles === "function") {
