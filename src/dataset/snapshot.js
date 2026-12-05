@@ -790,7 +790,59 @@ export function collectRawTextRowsFromArticles(
     : { selected: rawFreshPool, metrics: { duplicateArticleIds: 0, duplicateContentHashes: 0, duplicateCanonicalUrls: 0 } };
   // Apply the same explicit content gates before slicing to the requested
   // target. Rejected quality candidates must not consume the fresh budget.
+  const evaluateRawCandidate = (article, {
+    role = "train",
+    commonLines = new Set(),
+    suppressRawText = false,
+  } = {}) => {
+    const reasons = [];
+    if (role !== "validation") {
+      const sourceText = article.text ?? article.rawText ?? "";
+      const quality = assessContentQuality({ url: article.sourceUrl ?? "", title: article.title ?? "", text: sourceText });
+      if (quality.decision !== "allow") {
+        for (const reason of quality.reasons) reasons.push(`quality:${reason}`);
+        return { ok: false, reasons };
+      }
+      if (config.trainRequireMissionFocus && !isTrainingFocusEligible(article)) {
+        reasons.push("quality:mission-focus");
+        return { ok: false, reasons };
+      }
+      if (config.trainRequireProseQuality && !isTrainingProseEligible({ sourceUrl: article.sourceUrl, title: article.title, text: sourceText })) {
+        reasons.push("quality:training-prose");
+        return { ok: false, reasons };
+      }
+    }
+    const { row, selected, gate } = corpusRowForArticle(article, {
+      mode: corpusMode,
+      corpusRole: role,
+      commonLines,
+      minChars,
+      minSentenceRatio,
+      suppressRawText,
+      supportedLanguages,
+      languageMinConfidence,
+      languageUnknownPolicy,
+    });
+    if (gate.decision === "reject") {
+      reasons.push(`curation:${gate.gate ?? "unknown"}`);
+      return { ok: false, reasons };
+    }
+    if (!row.languageEligible) {
+      reasons.push(`language:${row.language || "und"}`);
+      return { ok: false, reasons };
+    }
+    const minLength = selected.source === "rawText" ? minChars : 20;
+    if (!row.text || row.text.length < minLength) {
+      reasons.push("short");
+      return { ok: false, reasons };
+    }
+    return { ok: true, row, selected, reasons };
+  };
+
   const freshEligible = rawStrictDedupe.selected.filter((article) => {
+    // Early quality gates are followed by the complete final evaluation below.
+    // No target-sized prefix is used to construct common lines or source
+    // representatives.
     const sourceText = article.text ?? article.rawText ?? "";
     const quality = assessContentQuality({ url: article.sourceUrl ?? "", title: article.title ?? "", text: sourceText });
     if (quality.decision !== "allow") return false;
@@ -798,6 +850,23 @@ export function collectRawTextRowsFromArticles(
     if (config.trainRequireProseQuality && !isTrainingProseEligible({ sourceUrl: article.sourceUrl, title: article.title, text: sourceText })) return false;
     return true;
   });
+
+  // Provisional population for common-line/source-representative state. It is
+  // built from the complete prefiltered candidate population and applies the
+  // complete final checks with empty line/representative state, so candidates
+  // rejected by language/min-length/dedupe cannot pollute later candidates'
+  // corpus-cleaning state.
+  const provisionalFresh = [];
+  const provisionalHashes = new Set();
+  for (const article of freshEligible) {
+    const prepared = evaluateRawCandidate(article);
+    if (!prepared.ok || provisionalHashes.has(prepared.row.contentHash)) continue;
+    provisionalHashes.add(prepared.row.contentHash);
+    provisionalFresh.push(article);
+  }
+
+  // Kept as the replay-budget seed only. It is deliberately NOT used for
+  // common-line or representative-source construction.
   const freshPool = freshEligible.slice(0, limit);
   let retainedPool = [];
   let replayPool = [];
@@ -853,7 +922,7 @@ export function collectRawTextRowsFromArticles(
     }
   }
 
-  const allPools = [...freshPool, ...retainedPool, ...replayPool, ...validationPool];
+  const allPools = [...provisionalFresh, ...retainedPool, ...replayPool, ...validationPool];
   const commonLines = buildCommonLines(allPools, { threshold: commonLineDocs });
   const sourceKey = (article) => article.fetchedContentHash || normalizeSourceUrl(article.sourceUrl) || article.articleId;
   // One representative full-text row per original source. Other curated chunks
@@ -898,6 +967,8 @@ export function collectRawTextRowsFromArticles(
     estimatedReplayShare: 0,
     corpusMode,
     articlesConsidered: allPools.length,
+    candidatesExamined: freshEligible.length,
+    provisionalEligible: provisionalFresh.length,
     articlesIncluded: 0,
     articlesExcluded: 0,
     excludedByReason: {},
@@ -929,47 +1000,13 @@ export function collectRawTextRowsFromArticles(
       if (kind === "fresh" && stats.fresh >= maxRows) break;
       const representative = mergeSourceRawText ? rawTextRepresentative.get(sourceKey(article)) : null;
       const suppressRawText = Boolean(representative && representative.articleId !== article.articleId);
-      if (role !== "validation") {
-        const sourceText = article.text ?? article.rawText ?? "";
-        const quality = assessContentQuality({ url: article.sourceUrl ?? "", title: article.title ?? "", text: sourceText });
-        if (quality.decision !== "allow") {
-          for (const reason of quality.reasons) bump(`quality:${reason}`);
-          continue;
-        }
-        if (config.trainRequireMissionFocus && !isTrainingFocusEligible(article)) {
-          bump("quality:mission-focus");
-          continue;
-        }
-        if (config.trainRequireProseQuality && !isTrainingProseEligible({ sourceUrl: article.sourceUrl, title: article.title, text: sourceText })) {
-          bump("quality:training-prose");
-          continue;
-        }
-      }
-      const { row, selected, gate } = corpusRowForArticle(article, {
-        mode: corpusMode,
-        corpusRole: role,
-        commonLines,
-        minChars,
-        minSentenceRatio,
-        suppressRawText,
-        supportedLanguages,
-        languageMinConfidence,
-        languageUnknownPolicy,
-      });
-      if (gate.decision === "reject") {
-        bump(`curation:${gate.gate ?? "unknown"}`);
+      const prepared = evaluateRawCandidate(article, { role, commonLines, suppressRawText });
+      if (!prepared.ok) {
+        for (const reason of prepared.reasons) bump(reason);
         continue;
       }
-      if (!row.languageEligible) {
-        bump(`language:${row.language || "und"}`);
-        continue;
-      }
+      const { row, selected } = prepared;
       if (row.rawTextSuppressed) stats.rawTextSuppressedRows += 1;
-      const minLength = selected.source === "rawText" ? minChars : 20;
-      if (!row.text || row.text.length < minLength) {
-        bump("short");
-        continue;
-      }
       const existing = byHash.get(row.contentHash);
       if (existing) {
         if (role === "validation") {
@@ -978,7 +1015,10 @@ export function collectRawTextRowsFromArticles(
         }
         existing.sourceArticleIds = existing.sourceArticleIds ?? [existing.articleId];
         if (!existing.sourceArticleIds.includes(article.articleId)) existing.sourceArticleIds.push(article.articleId);
-        roleIds.push(article.articleId);
+        // Fresh membership means final selected-row membership. Duplicate
+        // source provenance stays on the row's sourceArticleIds; it must not
+        // enter freshArticleIds and be consumed/deferred as if it had a row.
+        if (kind !== "fresh") roleIds.push(article.articleId);
         stats.deduplicatedArticles += 1;
         continue;
       }
@@ -1009,9 +1049,9 @@ export function collectRawTextRowsFromArticles(
 
   // Continue through the full final filter pipeline until the requested
   // number of fresh rows is actually selected. The intermediate freshPool is
-  // still used for replay sizing and common-line construction, but it cannot
-  // cap final selection: later candidates that survive language/min-length/
-  // dedupe checks must fill rejected early slots.
+  // still used for replay sizing, but it cannot cap final selection or shape
+  // common-line/representative state: later candidates that survive language/
+  // min-length/dedupe checks must fill rejected early slots.
   addPool(freshEligible, "train", freshArticleIds, "fresh", limit);
   if (stats.strictFresh) {
     stats.strictFresh.finalFreshArticles = freshArticleIds.length;
