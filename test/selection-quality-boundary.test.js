@@ -696,3 +696,41 @@ test("same-source raw representation is deterministic across insertion order", a
     );
   }
 });
+
+test("identical raw documents contribute only once to the common-line threshold", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "sma-raw-common-line-duplicates-"));
+  const store = await ArticleStore.open(dir);
+  try {
+    const duplicateRaw = Array.from({ length: 20 }, (_, i) =>
+      `Steam engines convert heat into mechanical work, and sentence ${i} explains the thermodynamic cycle.`,
+    ).join("\n");
+    const ids = [];
+    for (let i = 0; i < 10; i += 1) {
+      ids.push(await seedArticle(store, {
+        text: `Short note ${i}`,
+        rawText: duplicateRaw,
+        sourceUrl: `https://example.org/common-line-duplicate/${i}`,
+      }));
+    }
+    const out = collectRawTextRowsFromArticles(store, {
+      limit: 20,
+      includeConsumed: false,
+      replayPercent: 0,
+      validationBlocks: 0,
+      deferValidationPartition: true,
+      historicalArticleIds: null,
+      strictFreshOnly: false,
+      corpusMode: "raw-text",
+      commonLineDocs: 10,
+    });
+    assert.equal(out.rows.length, 1);
+    assert.equal(out.freshArticleIds.length, 1);
+    assert.ok(ids.includes(out.freshArticleIds[0]));
+    assert.equal(out.rows[0].corpusTextSource, "rawText");
+    assert.equal(out.stats.deduplicatedArticles, 9);
+    assert.equal(out.stats.excludedByReason?.short ?? 0, 0);
+  } finally {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -914,8 +914,21 @@ export function collectRawTextRowsFromArticles(
   // Common lines are a corpus-level statistic over the complete prefiltered
   // candidate population, not a provisional selection state. They are computed
   // once and do not change based on which candidates later survive selection.
+  // Identical raw documents contribute at most once: otherwise re-crawled or
+  // re-segmented copies can cross the common-line threshold by themselves and
+  // erase the only substantive row before normal content-hash deduplication.
   const candidatePools = [...freshEligible, ...retainedPool, ...replayPool, ...validationPool];
-  const commonLines = buildCommonLines(candidatePools, { threshold: commonLineDocs });
+  const commonLineDocuments = [];
+  const commonLineRawHashes = new Set();
+  for (const article of candidatePools) {
+    const rawText = typeof article.rawText === "string" ? article.rawText : "";
+    if (!rawText.trim()) continue;
+    const rawHash = contentHash(rawText);
+    if (commonLineRawHashes.has(rawHash)) continue;
+    commonLineRawHashes.add(rawHash);
+    commonLineDocuments.push(article);
+  }
+  const commonLines = buildCommonLines(commonLineDocuments, { threshold: commonLineDocs });
   // Diagnostic population only: candidates that pass final text/language/gate
   // checks under common-line state before source suppression or content-hash
   // deduplication. It does not drive state or selection.
