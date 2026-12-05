@@ -251,7 +251,10 @@ export class RegistryStore {
           const m = JSON.parse(readFileSync(path.join(manifestDir, file), "utf8"));
           if (!m?.runId) continue;
           const recoverableDecision = m.decision === "promoted" || m.decision === "rejected" || m.decision === "inconclusive";
-          if (recoverableDecision && m.consumed !== true && m.settled !== true) protectedIds.add(m.runId);
+          const pendingApproval = m.evaluationOnly === true && m.approvalStarted === true && m.settled !== true;
+          if (pendingApproval || (recoverableDecision && m.consumed !== true && m.settled !== true)) {
+            protectedIds.add(m.runId);
+          }
         } catch { /* unreadable manifest is not silently promoted */ }
       }
     }

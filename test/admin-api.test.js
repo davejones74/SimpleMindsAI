@@ -77,6 +77,16 @@ test("admin API: jobs, eligibility, brain versions, teacher readiness, guarded s
     assert.equal(elig.body.trainable, 0);
     assert.equal(elig.body.eligible, false);
 
+    const pending = await jget(`${h.base}/api/admin/training/pending-candidates`);
+    assert.equal(pending.status, 200);
+    assert.deepEqual(pending.body.pending, []);
+
+    const missingPending = await jpost(
+      `${h.base}/api/admin/training/pending-candidates/run-999/approve`,
+      { expected: { pendingDecisionHash: "not-a-real-hash" } },
+    );
+    assert.equal(missingPending.status, 404);
+
     const versions = await jget(`${h.base}/api/admin/brain/versions`);
     assert.equal(versions.status, 200);
     assert.equal(versions.body.available, false);

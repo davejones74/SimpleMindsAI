@@ -163,6 +163,165 @@ async function updateManifest(manifestPath, manifest, fields) {
   return updated;
 }
 
+const PENDING_DECISION_STATUS = "pending-decision";
+
+function hashJson(value) {
+  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
+function isPendingEvaluationManifest(m) {
+  return (
+    m?.evaluationOnly === true &&
+    m.consumed !== true &&
+    m.settled !== true &&
+    (m.status === PENDING_DECISION_STATUS || m.approvalStarted === true)
+  );
+}
+
+/**
+ * Durable pending candidates are admission barriers: no new training run may
+ * select or consume a different snapshot while an evaluation-only candidate is
+ * awaiting an explicit operator decision.
+ */
+export async function listPendingCandidates({ dir = config.paths.snapshots } = {}) {
+  let files = [];
+  try {
+    files = (await readdir(dir)).filter((file) => file.endsWith("-manifest.json"));
+  } catch {
+    return [];
+  }
+  const pending = [];
+  for (const file of files) {
+    const manifestPath = path.join(dir, file);
+    const manifest = await readManifest(manifestPath);
+    if (!isPendingEvaluationManifest(manifest)) continue;
+    pending.push({ ...manifest, manifestPath });
+  }
+  return pending.sort((a, b) => String(a.runId).localeCompare(String(b.runId)));
+}
+
+function assertExpectedPendingIdentity(manifest, expected = {}) {
+  const pending = manifest?.pendingCandidate;
+  const fail = (code, message) => {
+    const err = new Error(message);
+    err.code = code;
+    err.statusCode = 409;
+    throw err;
+  };
+  if (!pending || !manifest.pendingDecisionHash) {
+    fail("PENDING_CANDIDATE_MISSING", "manifest has no durable pending candidate");
+  }
+  if (manifest.pendingDecisionHash !== hashJson(pending)) {
+    fail("PENDING_CANDIDATE_CORRUPT", "pending candidate fingerprint does not match its manifest evidence");
+  }
+  const expectedHash = expected.pendingDecisionHash ?? expected.decisionHash ?? null;
+  if (!expectedHash || expectedHash !== manifest.pendingDecisionHash) {
+    fail(
+      "PENDING_CANDIDATE_STALE",
+      "pending candidate fingerprint does not match the evidence supplied for approval",
+    );
+  }
+  const checks = [
+    ["runId", manifest.runId],
+    ["candidateVersion", pending.candidateVersion],
+    ["candidateModelId", pending.candidateModelId],
+    ["parentVersion", pending.parentVersion],
+    ["activeVersion", pending.activeVersion],
+    ["datasetId", pending.datasetId],
+    ["datasetVersion", pending.datasetVersion],
+    ["snapshotFileHash", pending.snapshotFileHash],
+    ["evaluationSetHash", pending.evaluationSetHash],
+    ["decision", pending.decision],
+    ["kind", pending.kind],
+  ];
+  for (const [key, actual] of checks) {
+    if (expected[key] != null && expected[key] !== actual) {
+      fail("PENDING_CANDIDATE_STALE", `pending candidate ${key} changed: expected ${expected[key]}, found ${actual}`);
+    }
+  }
+  return pending;
+}
+
+async function assertPendingDataStillIntact({ registry, manifest, pending, store, trainer, evalDir }) {
+  const fail = (code, message) => {
+    const err = new Error(message);
+    err.code = code;
+    err.statusCode = 409;
+    throw err;
+  };
+  const model = typeof registry.getModel === "function" ? registry.getModel(pending.candidateModelId) : null;
+  if (!model || model.trainingRunId !== manifest.runId || (model.meta?.pythonVersion ?? null) !== pending.candidateVersion) {
+    fail("PENDING_CANDIDATE_MODEL_MISMATCH", "candidate model record does not match the pending manifest");
+  }
+  const run = typeof registry.getRun === "function" ? registry.getRun(manifest.runId) : null;
+  if (!run || run.datasetId !== pending.datasetId || run.datasetVersion !== pending.datasetVersion) {
+    fail("PENDING_RUN_DATASET_MISMATCH", "run dataset identity does not match the pending candidate");
+  }
+  const snapshotFileHash = computeFileHash(pending.datasetFile);
+  if (snapshotFileHash !== pending.snapshotFileHash) {
+    fail("PENDING_SNAPSHOT_CHANGED", "immutable training snapshot hash changed after the candidate was evaluated");
+  }
+  const evalFile =
+    pending.evaluationSetFile ??
+    path.join(evalDir ?? config.paths.evaluation, `${config.evalDatasetId}.jsonl`);
+  if (!existsSync(evalFile) || computeFileHash(evalFile) !== pending.evaluationSetHash) {
+    fail("PENDING_EVALUATION_SET_CHANGED", "frozen evaluation set changed after the candidate was evaluated");
+  }
+  const active = await trainer.resolveBaseline();
+  if (active?.version !== pending.activeVersion) {
+    fail(
+      "PENDING_STABLE_PARENT_CHANGED",
+      `active pointer changed from ${pending.activeVersion ?? "none"} to ${active?.version ?? "none"}`,
+    );
+  }
+  if (typeof trainer.resolveVersion === "function") {
+    const parent = await trainer.resolveVersion(pending.parentVersion);
+    if (parent?.version !== pending.parentVersion) {
+      fail("PENDING_TRAINING_PARENT_CHANGED", `training parent ${pending.parentVersion} is no longer resolvable`);
+    }
+  }
+  if (pending.workingSupported && typeof trainer.resolveWorking === "function") {
+    const working = await trainer.resolveWorking();
+    const currentWorking = working?.version ?? null;
+    const bootstrap = pending.kind === "advance-working" &&
+      currentWorking === null &&
+      pending.parentVersion === pending.stableBaselineVersion;
+    if (!bootstrap && currentWorking !== pending.parentVersion) {
+      fail(
+        "PENDING_WORKING_PARENT_CHANGED",
+        `working parent changed from ${pending.parentVersion} to ${currentWorking ?? "none"}`,
+      );
+    }
+  }
+  for (const id of pending.freshArticleIds ?? []) {
+    const article = typeof store.getArticle === "function" ? store.getArticle(id) : null;
+    if (!article) fail("PENDING_ARTICLE_MISSING", `fresh article ${id} no longer exists`);
+    if (article.consumedAt) fail("PENDING_ARTICLE_CONSUMED", `fresh article ${id} was consumed before approval`);
+  }
+}
+
+function pendingContributionRecord(store, manifest, decisionOverride = null) {
+  if (typeof store.recordTrainingContribution !== "function") return Promise.resolve();
+  const pending = manifest.pendingCandidate ?? {};
+  const workingApproval = pending.kind === "advance-working";
+  const decision = decisionOverride ?? (workingApproval ? pending.decision ?? "inconclusive" : "promoted");
+  return store.recordTrainingContribution({
+    runId: manifest.runId,
+    decision,
+    version: pending.candidateVersion ?? null,
+    parentVersion: pending.parentVersion ?? null,
+    freshArticleIds: pending.freshArticleIds ?? manifest.freshArticleIds ?? [],
+    replayArticleIds: pending.replayArticleIds ?? [],
+    trainTokensSeen: pending.training?.tokensSeen ?? null,
+    replayTokensSeen: pending.training?.replayTokensSeen ?? null,
+    validationTokensSeen: pending.training?.validationTokensSeen ?? null,
+    stableDecision: pending.decision ?? null,
+    workingDecision: pending.workingDecision ?? null,
+    workingVersion: workingApproval ? pending.candidateVersion ?? null : null,
+    stableBaselineVersion: pending.stableBaselineVersion ?? null,
+    checkpointRole: workingApproval ? "working" : "stable",
+  });
+}
 
 export async function executeFullRun({
   registry,
@@ -193,6 +352,7 @@ export async function executeFullRun({
   // enabled, the snapshot is built from accumulated REVIEWED material and the
   // run consumes no articles because there are no fresh ids.
   const corpusOnly = options.allowCorpusOnly === true;
+  const evaluationOnly = options.evaluationOnly === true;
   const validationPolicy = options.validationPolicy ?? config.trainValidationPolicy;
   const requireProspectiveValidation = options.requireProspectiveValidation ?? config.trainValidationRequireProspective;
   const corpusPolicy = corpusOnly ? "accumulated-reviewed-corpus" : "fresh-delta";
@@ -244,6 +404,11 @@ export async function executeFullRun({
     pythonMode &&
     typeof t.publishCandidate === "function" &&
     typeof t.discardCandidate === "function";
+  if (evaluationOnly && !stagingSupported) {
+    const err = new Error("evaluation-only training requires a staging-capable trainer");
+    err.code = "EVALUATION_ONLY_UNSUPPORTED";
+    throw err;
+  }
 
   // Recovery is lock-driven: acquiring the lock reclaims a dead owner's run
   // (see RegistryStore.acquireRunLock) without blanket-failing unrelated runs.
@@ -318,6 +483,20 @@ export async function executeFullRun({
   let manifestPath = null;
   let generationQuality = null;
   try {
+    const pendingCandidates = await listPendingCandidates({
+      dir: options.paths?.snapshots ?? config.paths.snapshots,
+    });
+    if (pendingCandidates.length) {
+      const pending = pendingCandidates[0];
+      const err = new Error(
+        `training is blocked by evaluation-only candidate ${pending.pendingCandidate?.candidateVersion ?? "unknown"} ` +
+          `from ${pending.runId}; approve or reject it explicitly before starting another run`,
+      );
+      err.code = "PENDING_CANDIDATE_APPROVAL_REQUIRED";
+      err.runId = pending.runId;
+      err.pendingDecisionHash = pending.pendingDecisionHash;
+      throw err;
+    }
     // Explicit-parent optimizer carry is validated before any snapshot is
     // collected. A missing/corrupt/incompatible state must not create a run
     // artifact or consume fresh material.
@@ -2087,7 +2266,104 @@ export async function executeFullRun({
         }
       : null;
 
-    if (decision.decision === "not_evaluated") {
+    let pendingCandidate = null;
+    let pendingDecisionHash = null;
+    if (evaluationOnly && (decision.decision === "promoted" || workingAccepted)) {
+      const kind = decision.decision === "promoted" ? "promote-stable" : "advance-working";
+      const activeNow = pythonMode && typeof t.resolveBaseline === "function" ? await t.resolveBaseline() : null;
+      pendingCandidate = {
+        schema: "sma/pending-candidate@1",
+        kind,
+        runId,
+        candidateVersion: trainingResult.version ?? null,
+        candidateModelId: candidate.modelId ?? null,
+        parentVersion: trainingBaseline?.version ?? stableBaseline?.version ?? null,
+        stableBaselineVersion: stableBaseline?.version ?? null,
+        activeVersion: activeNow?.version ?? null,
+        workingSupported: Boolean(workingSupported),
+        decision: decision.decision,
+        workingDecision: workingDecision?.decision ?? null,
+        datasetId: snapshot.manifest.datasetId,
+        datasetVersion: snapshot.manifest.datasetVersion,
+        datasetFile: snapshot.manifest.file,
+        datasetHash: trainingResult.datasetHash ?? snapshot.manifest.hash ?? null,
+        snapshotFileHash: computeFileHash(snapshot.manifest.file),
+        evaluationSetFile: evalSet.file,
+        evaluationSetHash: computeFileHash(evalSet.file),
+        broadEvaluationSetHash: broadEvalSet ? computeFileHash(broadEvalSet.file) : null,
+        freshEvaluationSetHashes: freshEvalSetHashes,
+        validationBank: validationBank?.manifest
+          ? {
+              bankVersion: validationBank.manifest.bankVersion ?? null,
+              manifestHash: validationBank.manifest.manifestHash ?? null,
+              contentHash: validationBank.manifest.contentHash ?? null,
+              selectedBlocks: validationBank.manifest.selectedBlocks ?? null,
+            }
+          : null,
+        partition: partition
+          ? {
+              policyVersion: partition.policyVersion,
+              clusterPolicyVersion: partition.clusterPolicyVersion,
+              splitHash: partition.splitHash,
+            }
+          : null,
+        freshArticleIds: [...(snapshot.manifest.freshArticleIds ?? [])],
+        replayArticleIds: [...(snapshot.manifest.replayArticleIds ?? [])],
+        validationArticleIds: [...(snapshot.manifest.validationArticleIds ?? [])],
+        snapshotArticleIds: snapshot.rows.map((row) => row.articleId),
+        baselineLoss: baselineResult.loss ?? null,
+        candidateLoss: candidateResult.loss ?? null,
+        broadBaselineLoss: broadBaselineResult?.loss ?? null,
+        broadCandidateLoss: broadCandidateResult?.loss ?? null,
+        broadDecision: broadDecision?.decision ?? null,
+        mission: missionShadow ?? null,
+        training: {
+          stepsCompleted: trainingResult.stepsCompleted ?? null,
+          tokensSeen: trainingResult.tokensSeen ?? null,
+          trainTokensSeen: trainingResult.trainTokensSeen ?? null,
+          replayTokensSeen: trainingResult.replayTokensSeen ?? null,
+          validationTokensSeen: trainingResult.validationTokensSeen ?? null,
+          trainBlockCount: trainingResult.trainBlockCount ?? null,
+          validationBlockCount: trainingResult.validationBlockCount ?? null,
+          freshDocumentCount: trainingResult.freshDocumentCount ?? null,
+          replayDocumentCount: trainingResult.replayDocumentCount ?? null,
+          datasetHash: trainingResult.datasetHash ?? null,
+          checkpointPath: trainingResult.checkpointPath ?? null,
+          staged: trainingResult.staged === true,
+        },
+        optimizerCarry: optimizerCarryRecord ?? null,
+        optimizerStepSemantics: optimizerStepSemantics ?? null,
+        workingLastGoodVersion: workingSupported ? (workingBaseline?.version ?? stableBaseline?.version ?? null) : null,
+        workingMeta,
+        createdAt: new Date().toISOString(),
+      };
+      pendingDecisionHash = hashJson(pendingCandidate);
+      manifest = await updateManifest(manifestPath, manifest, {
+        status: PENDING_DECISION_STATUS,
+        evaluationOnly: true,
+        pendingCandidate,
+        pendingDecisionHash,
+        pendingDecisionAt: pendingCandidate.createdAt,
+        approvalStarted: false,
+        settled: false,
+        published: false,
+        activated: false,
+        consumed: false,
+        workingAdvanced: false,
+        workingVersion: null,
+        workingLastGoodVersion: pendingCandidate.workingLastGoodVersion,
+        workingMeta,
+        decision: decision.decision,
+        workingDecision: workingDecision?.decision ?? null,
+        workingGuard: workingDecision ?? null,
+      });
+    }
+
+    if (pendingCandidate) {
+      // Evaluation-only runs stop here. The staged candidate remains unpublished,
+      // active.json is untouched, working is not advanced, and the selected fresh
+      // articles remain unconsumed until an explicit approval operation.
+    } else if (decision.decision === "not_evaluated") {
       if (stagedCandidate) await discardRejected(t, trainingResult.version, runId, options, logger);
       manifest = await updateManifest(manifestPath, manifest, {
         consumed: false,
@@ -2252,7 +2528,7 @@ export async function executeFullRun({
     // fresh rows are the run's real input; replay rows are historical material
     // the run sampled; and the decision records whether either reached a
     // published model. Best-effort — a ledger write must never fail a valid run.
-    if (typeof store.recordTrainingContribution === "function") {
+    if (!pendingCandidate && typeof store.recordTrainingContribution === "function") {
       try {
         await store.recordTrainingContribution({
           runId,
@@ -2278,27 +2554,36 @@ export async function executeFullRun({
 
     // ---- persist the decision on the model, then close the run ----
     await registry.modelEvent(candidate.modelId, {
-      status: decision.decision === "promoted" ? "promoted" : decision.decision === "inconclusive" ? "inconclusive" : "rejected",
+      status: pendingCandidate
+        ? "candidate"
+        : decision.decision === "promoted"
+          ? "promoted"
+          : decision.decision === "inconclusive"
+            ? "inconclusive"
+            : "rejected",
       evaluationScore: pythonMode ? candidateResult.loss : candidateResult.score100,
       evalRunId: pythonMode ? null : candidateResult.evalRunId,
-      note: pythonMode
-        ? `loss ${fmt(baselineResult.loss)} -> ${fmt(candidateResult.loss)} (improvement ${fmt(decision.improvement)}); ${decision.reason}`
-        : `delta ${decision.delta.toFixed(4)} (${decision.base.toFixed(4)} -> ${decision.candidate.toFixed(4)})`,
+      note: pendingCandidate
+        ? `evaluation-only candidate ${trainingResult.version} pending explicit approval (${pendingCandidate.kind})`
+        : pythonMode
+          ? `loss ${fmt(baselineResult.loss)} -> ${fmt(candidateResult.loss)} (improvement ${fmt(decision.improvement)}); ${decision.reason}`
+          : `delta ${decision.delta.toFixed(4)} (${decision.base.toFixed(4)} -> ${decision.candidate.toFixed(4)})`,
     });
 
     await registry.completeRun(runId, {
       // Persist the gate's actual terminal decision. Inconclusive is a real
       // terminal outcome, not a rejection: it means there was no defensible
       // evidence either way, and the batch must not be consumed.
-      status: terminalRunStatus(decision.decision),
-      promotionStatus: decision.decision,
-      note:
-        decision.reason ??
-        (decision.decision === "promoted"
-          ? "promotion gate passed"
-          : decision.decision === "inconclusive"
-            ? "promotion gate inconclusive"
-            : "promotion gate rejected candidate"),
+      status: pendingCandidate ? PENDING_DECISION_STATUS : terminalRunStatus(decision.decision),
+      promotionStatus: pendingCandidate ? "pending-approval" : decision.decision,
+      note: pendingCandidate
+        ? `evaluation-only ${pendingCandidate.kind} pending explicit approval; active/working/consumption unchanged`
+        : decision.reason ??
+          (decision.decision === "promoted"
+            ? "promotion gate passed"
+            : decision.decision === "inconclusive"
+              ? "promotion gate inconclusive"
+              : "promotion gate rejected candidate"),
       resultModelId: candidate.modelId,
       stableBaselineVersion: stableBaseline?.version ?? null,
       workingParentVersion: trainingBaseline?.version ?? null,
@@ -2309,9 +2594,13 @@ export async function executeFullRun({
       optimizerStepSemantics,
       workingRollback,
       workingDecision: workingDecision?.decision ?? null,
-      workingVersion: workingAccepted ? trainingResult.version ?? null : null,
-      workingAdvanced: workingAccepted,
+      workingVersion: pendingCandidate ? null : workingAccepted ? trainingResult.version ?? null : null,
+      workingAdvanced: pendingCandidate ? false : workingAccepted,
       workingGuard: workingDecision ?? null,
+      evaluationOnly: Boolean(pendingCandidate),
+      pendingDecision: pendingCandidate?.kind ?? null,
+      pendingDecisionHash,
+      pendingDecisionAt: pendingCandidate?.createdAt ?? null,
       examplesProcessed: trainingResult.recordsProcessed ?? snapshot.manifest.recordCount,
       examplesSkipped: Math.max(0, rows.length - snapshot.manifest.recordCount),
       baselineEvaluation: pythonMode
@@ -2421,7 +2710,7 @@ export async function executeFullRun({
             error: generationQuality.error ?? null,
           }
         : null,
-      activatedVersion: pythonMode && decision.decision === "promoted" ? trainingResult.version : null,
+      activatedVersion: !pendingCandidate && pythonMode && decision.decision === "promoted" ? trainingResult.version : null,
       // Run linkage: Node run -> frozen dataset -> Python execution -> committed
       // candidate. Checkpoint path/version stay a secondary integrity check.
       runLinkage: pythonMode
@@ -2446,7 +2735,14 @@ export async function executeFullRun({
       },
     });
 
-    logger.log && logger.log(`[lifecycle] run ${runId} -> ${decision.decision} (delta ${fmt(decision.improvement ?? decision.delta)})`);
+    if (pendingCandidate) {
+      logger.log &&
+        logger.log(
+          `[lifecycle] run ${runId} -> pending-decision (${pendingCandidate.kind}, candidate ${trainingResult.version}); active/working/consumption unchanged`,
+        );
+    } else {
+      logger.log && logger.log(`[lifecycle] run ${runId} -> ${decision.decision} (delta ${fmt(decision.improvement ?? decision.delta)})`);
+    }
     return {
       decision,
       baseline: baselineResult,
@@ -2454,6 +2750,8 @@ export async function executeFullRun({
       snapshot,
       plan,
       run: registry.getRun(runId),
+      pendingCandidate,
+      pendingDecisionHash,
     };
   } catch (err) {
     // Crash recovery. A crash after the promotion decision but before the
@@ -2710,6 +3008,7 @@ async function completePromotion({
   commitConsumption,
   setActive,
   worker,
+  consumptionIds = null,
 }) {
   const version = trainerResult?.version ?? savedManifest.resultVersion ?? null;
   if (!version) {
@@ -2752,9 +3051,284 @@ async function completePromotion({
     status: "promoted",
     consumed: false,
   });
-  const consumption = await commitConsumption(next.snapshotArticleIds ?? savedManifest.snapshotArticleIds ?? [], runId);
+  const consumption = await commitConsumption(
+    consumptionIds ?? next.snapshotArticleIds ?? savedManifest.snapshotArticleIds ?? [],
+    runId,
+  );
   next = await updateManifest(manifestPath, next, { consumed: true });
   return consumption;
+}
+
+async function finalizeApprovedPending({ registry, store, manifest, manifestPath, logger = console }) {
+  const pending = manifest.pendingCandidate;
+  if (!pending) throw new Error("approved pending candidate is missing its durable descriptor");
+  const workingApproval = pending.kind === "advance-working";
+  const finalStatus = workingApproval ? pending.decision ?? "inconclusive" : "promoted";
+  const now = new Date().toISOString();
+  const settled = await updateManifest(manifestPath, manifest, {
+    evaluationOnly: true,
+    approvalStarted: true,
+    settled: true,
+    status: finalStatus,
+    approvedAt: manifest.approvedAt ?? now,
+    settledAt: manifest.settledAt ?? now,
+    consumed: true,
+    activated: !workingApproval,
+    workingAdvanced: workingApproval ? true : Boolean(pending.workingSupported),
+    workingVersion: pending.workingSupported ? pending.candidateVersion : null,
+    workingLastGoodVersion: pending.workingLastGoodVersion ?? null,
+    workingMeta: pending.workingMeta ?? null,
+    activatedVersion: workingApproval ? null : pending.candidateVersion,
+    published: true,
+  });
+  await registry.completeRun(manifest.runId, {
+    status: finalStatus,
+    promotionStatus: workingApproval ? pending.decision : "promoted",
+    note: workingApproval
+      ? "evaluation-only candidate approved; working advanced, active unchanged"
+      : "evaluation-only candidate approved and promoted",
+    resultModelId: pending.candidateModelId ?? null,
+    activatedVersion: workingApproval ? null : pending.candidateVersion,
+    workingAdvanced: workingApproval ? true : Boolean(pending.workingSupported),
+    workingVersion: pending.workingSupported ? pending.candidateVersion : null,
+  });
+  const desiredModelStatus = workingApproval
+    ? pending.decision === "inconclusive"
+      ? "inconclusive"
+      : "rejected"
+    : "promoted";
+  const currentModel = typeof registry.getModel === "function" ? registry.getModel(pending.candidateModelId) : null;
+  if (currentModel?.status !== desiredModelStatus) {
+    await registry.modelEvent(pending.candidateModelId, {
+      status: desiredModelStatus,
+      note: workingApproval
+        ? "evaluation-only candidate approved for working advancement; active unchanged"
+        : "evaluation-only candidate approved and promoted",
+    });
+  }
+  try {
+    await pendingContributionRecord(store, settled);
+  } catch (err) {
+    logger?.warn?.(`[lifecycle] approved pending contribution record failed: ${err.message}`);
+  }
+  return settled;
+}
+
+/**
+ * Explicitly approve a durable evaluation-only candidate. This NEVER mutates
+ * active.json directly: it validates the immutable pending identity, then uses
+ * the same publish/activate/consume helpers as normal lifecycle promotion.
+ * Repeated approval is idempotent; stale or concurrent approval fails closed.
+ */
+export async function approvePendingCandidate({
+  registry,
+  store,
+  trainer,
+  runId,
+  expected = {},
+  options = {},
+  logger = console,
+  setActive = setActiveVersion,
+  worker = null,
+  markConsumed = null,
+} = {}) {
+  if (!registry || !store || !trainer) throw new Error("approvePendingCandidate requires registry, store and trainer");
+  const t = assertTrainer(trainer);
+  const dir = options.paths?.snapshots ?? config.paths.snapshots;
+  const manifestPath = path.join(dir, `${runId}-manifest.json`);
+  const commitConsumption =
+    markConsumed ?? ((ids, id, meta = {}) => store.markConsumed(ids, { runId: id, ...meta }));
+  if (!(await registry.acquireRunLock(config.runLockStaleMs))) {
+    const err = new Error("cannot approve pending candidate: another training or approval operation holds RUN.lock");
+    err.code = "RUN_LOCK_HELD";
+    throw err;
+  }
+  try {
+    let manifest = await readManifest(manifestPath);
+    if (!manifest) {
+      const err = new Error(`pending candidate manifest not found for ${runId}`);
+      err.code = "PENDING_CANDIDATE_MISSING";
+      err.statusCode = 404;
+      throw err;
+    }
+    const pending = assertExpectedPendingIdentity(manifest, expected);
+    if (manifest.consumed === true) {
+      const finalized = await finalizeApprovedPending({ registry, store, manifest, manifestPath, logger });
+      return { approved: true, alreadyCommitted: true, runId, pendingCandidate: pending, manifest: finalized };
+    }
+    if (!isPendingEvaluationManifest(manifest)) {
+      const err = new Error(`run ${runId} is not an evaluation-only candidate pending approval`);
+      err.code = "PENDING_CANDIDATE_STATE_INVALID";
+      err.statusCode = 409;
+      throw err;
+    }
+    if (manifest.approvalStarted !== true) {
+      await assertPendingDataStillIntact({
+        registry,
+        manifest,
+        pending,
+        store,
+        trainer: t,
+        evalDir: options.paths?.evaluation,
+      });
+      manifest = await updateManifest(manifestPath, manifest, {
+        approvalStarted: true,
+        status: "approval-in-progress",
+        approvedAt: new Date().toISOString(),
+      });
+    }
+    if (pending.kind === "promote-stable") {
+      const approvalManifest = {
+        ...manifest,
+        workingAdvanced: Boolean(pending.workingSupported),
+        workingVersion: pending.workingSupported ? pending.candidateVersion : null,
+        workingLastGoodVersion: pending.workingLastGoodVersion ?? null,
+        workingMeta: pending.workingMeta ?? null,
+      };
+      await completePromotion({
+        runId,
+        savedManifest: approvalManifest,
+        manifestPath,
+        trainer: t,
+        trainerResult: null,
+        options,
+        commitConsumption,
+        setActive,
+        worker,
+        consumptionIds: pending.freshArticleIds ?? [],
+      });
+    } else if (pending.kind === "advance-working") {
+      await completeWorkingAdvancement({
+        runId,
+        savedManifest: manifest,
+        manifestPath,
+        trainer: t,
+        options,
+        commitConsumption,
+        logger,
+      });
+    } else {
+      const err = new Error(`unknown pending candidate kind ${pending.kind}`);
+      err.code = "PENDING_CANDIDATE_STATE_INVALID";
+      throw err;
+    }
+    const after = await readManifest(manifestPath);
+    if (!after || after.consumed !== true) {
+      const err = new Error(`approval of ${runId} did not commit consumption; left for inspection`);
+      err.code = "PENDING_APPROVAL_INCOMPLETE";
+      throw err;
+    }
+    const finalized = await finalizeApprovedPending({ registry, store, manifest: after, manifestPath, logger });
+    return { approved: true, alreadyCommitted: false, runId, pendingCandidate: pending, manifest: finalized };
+  } finally {
+    try { registry.releaseRunLock(); } catch { /* already released */ }
+  }
+}
+
+/**
+ * Explicitly reject a pending evaluation-only candidate. The staged weights are
+ * discarded with a retained audit record; fresh articles are deferred under the
+ * existing rejection policy and are never consumed. active/working stay fixed.
+ */
+export async function rejectPendingCandidate({
+  registry,
+  store,
+  trainer,
+  runId,
+  expected = {},
+  reason = "operator rejected pending evaluation-only candidate",
+  options = {},
+  logger = console,
+} = {}) {
+  if (!registry || !store || !trainer) throw new Error("rejectPendingCandidate requires registry, store and trainer");
+  const t = assertTrainer(trainer);
+  const dir = options.paths?.snapshots ?? config.paths.snapshots;
+  const manifestPath = path.join(dir, `${runId}-manifest.json`);
+  if (!(await registry.acquireRunLock(config.runLockStaleMs))) {
+    const err = new Error("cannot reject pending candidate: another training or approval operation holds RUN.lock");
+    err.code = "RUN_LOCK_HELD";
+    throw err;
+  }
+  try {
+    let manifest = await readManifest(manifestPath);
+    if (!manifest) {
+      const err = new Error(`pending candidate manifest not found for ${runId}`);
+      err.code = "PENDING_CANDIDATE_MISSING";
+      err.statusCode = 404;
+      throw err;
+    }
+    const pending = assertExpectedPendingIdentity(manifest, expected);
+    if (manifest.consumed === true || manifest.settled === true) {
+      const err = new Error(`run ${runId} is already settled and cannot be rejected`);
+      err.code = "PENDING_CANDIDATE_ALREADY_SETTLED";
+      err.statusCode = 409;
+      throw err;
+    }
+    if (manifest.approvalStarted === true) {
+      const err = new Error(`run ${runId} approval already started; rejection is no longer safe`);
+      err.code = "PENDING_CANDIDATE_APPROVAL_STARTED";
+      err.statusCode = 409;
+      throw err;
+    }
+    if (!isPendingEvaluationManifest(manifest)) {
+      const err = new Error(`run ${runId} is not an evaluation-only candidate pending approval`);
+      err.code = "PENDING_CANDIDATE_STATE_INVALID";
+      err.statusCode = 409;
+      throw err;
+    }
+    await assertPendingDataStillIntact({
+      registry,
+      manifest,
+      pending,
+      store,
+      trainer: t,
+      evalDir: options.paths?.evaluation,
+    });
+    await discardRejected(t, pending.candidateVersion, runId, options, logger);
+    if (typeof store.deferArticles === "function") {
+      await store.deferArticles(pending.freshArticleIds ?? [], {
+        runId,
+        reason,
+        maxRetries: config.jobs.training.maxRejectedRetries,
+        cooldownBaseMs: config.trainDeferralCooldownBaseMs,
+        cooldownMaxMs: config.trainDeferralCooldownMaxMs,
+      });
+    }
+    const now = new Date().toISOString();
+    manifest = await updateManifest(manifestPath, manifest, {
+      status: "pending-rejected",
+      settled: true,
+      settledAt: now,
+      operatorDecision: "rejected",
+      operatorReason: reason,
+      published: false,
+      activated: false,
+      consumed: false,
+      workingAdvanced: false,
+      workingVersion: null,
+      activatedVersion: null,
+    });
+    await registry.completeRun(runId, {
+      status: "rejected",
+      promotionStatus: "operator-rejected",
+      note: reason,
+      activatedVersion: null,
+      workingAdvanced: false,
+      workingVersion: null,
+    });
+    const currentModel = typeof registry.getModel === "function" ? registry.getModel(pending.candidateModelId) : null;
+    if (currentModel?.status !== "rejected") {
+      await registry.modelEvent(pending.candidateModelId, { status: "rejected", note: reason });
+    }
+    try {
+      await pendingContributionRecord(store, manifest, "rejected");
+    } catch (err) {
+      logger?.warn?.(`[lifecycle] rejected pending contribution record failed: ${err.message}`);
+    }
+    return { rejected: true, runId, pendingCandidate: pending, manifest };
+  } finally {
+    try { registry.releaseRunLock(); } catch { /* already released */ }
+  }
 }
 
 /**
@@ -2930,6 +3504,9 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
     const m = await readManifest(manifestPath);
     if (!m || m.consumed === true || m.settled === true) continue;
     if (m.decision !== "promoted" && m.decision !== "rejected" && m.decision !== "inconclusive") continue;
+    // Evaluation-only candidates require a separate explicit approval. Never let
+    // a generic restart/recovery sweep turn one into an automatic promotion.
+    if (m.evaluationOnly === true) continue;
     try {
       if (m.decision !== "promoted" && m.workingAdvanced === true) {
         await completeWorkingAdvancement({

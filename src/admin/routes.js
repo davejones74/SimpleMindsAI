@@ -969,6 +969,31 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
     ok(res, { job });
   }));
 
+  router.get("/training/pending-candidates", asyncRoute(async (_req, res) => {
+    const sup = requireSupervisor(res);
+    if (!sup) return;
+    const pending = await sup.listPendingCandidates();
+    ok(res, { pending });
+  }));
+
+  router.post("/training/pending-candidates/:runId/approve", blockWrites, asyncRoute(async (req, res) => {
+    const sup = requireSupervisor(res);
+    if (!sup) return;
+    const result = await sup.approvePendingCandidate(req.params.runId, req.body?.expected ?? {});
+    ok(res, result);
+  }));
+
+  router.post("/training/pending-candidates/:runId/reject", blockWrites, asyncRoute(async (req, res) => {
+    const sup = requireSupervisor(res);
+    if (!sup) return;
+    const result = await sup.rejectPendingCandidate(
+      req.params.runId,
+      req.body?.expected ?? {},
+      req.body?.reason,
+    );
+    ok(res, result);
+  }));
+
   router.post("/training/start", blockWrites, asyncRoute(async (req, res) => {
     const sup = requireSupervisor(res);
     if (!sup) return;
@@ -977,6 +1002,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       parentVersion: req.body?.parentVersion ?? null,
       carryOptimizerFromParent: req.body?.carryOptimizerFromParent === true,
       strictFreshOnly: req.body?.strictFreshOnly === true,
+      evaluationOnly: req.body?.evaluationOnly === true,
       minEligible: req.body?.minEligible,
     });
     ok(res, { job });

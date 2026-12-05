@@ -1,12 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { ArticleStore } from "../src/storage/article-store.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
-import { executeFullRun, recoverPendingPromotions } from "../src/training/lifecycle.js";
+import { approvePendingCandidate, executeFullRun, listPendingCandidates, recoverPendingPromotions, rejectPendingCandidate } from "../src/training/lifecycle.js";
 import { decideWorkingAdvancement } from "../src/training/working-guard.js";
 import { config } from "../src/config.js";
 
@@ -579,4 +579,422 @@ test("recovery: a working-advanced manifest is re-driven without moving active",
   assert.deepEqual(calls.working, ["v777"]);
   assert.deepEqual(calls.activate, [], "stable active pointer must not move");
   await registry.close();
+});
+
+test("evaluation-only run stages a pending candidate without promotion or consumption", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: {
+        ...options,
+        parentVersion: "v1051",
+        carryOptimizerFromParent: true,
+        evaluationOnly: true,
+      },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+
+    assert.equal(out.run.status, "pending-decision");
+    assert.equal(out.run.promotionStatus, "pending-approval");
+    assert.equal(out.run.activatedVersion, null);
+    assert.equal(out.run.workingAdvanced, false);
+    assert.equal(fake.calls.publish.length, 0, "candidate must remain staged");
+    assert.equal(fake.calls.activate.length, 0, "active pointer must not move");
+    assert.equal(fake.calls.working.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0, "fresh articles must remain unconsumed");
+    assert.equal(store.listContributions().length, 0, "pending candidate is not recorded as promoted");
+    assert.ok(out.pendingDecisionHash);
+
+    const pending = await listPendingCandidates({ dir: options.paths.snapshots });
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].runId, out.run.runId);
+    assert.equal(pending[0].pendingCandidate.candidateVersion, out.run.runLinkage.pythonVersion);
+    assert.equal(pending[0].pendingCandidate.parentVersion, "v1051");
+    assert.equal(pending[0].pendingCandidate.freshArticleIds.length > 0, true);
+    assert.equal(pending[0].published, false);
+    assert.equal(pending[0].activated, false);
+    assert.equal(pending[0].consumed, false);
+
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.deepEqual(recovered, [], "generic recovery must not auto-promote a pending candidate");
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+
+    await assert.rejects(
+      executeFullRun({
+        registry,
+        options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true },
+        deps: { store, trainer: fake.trainer, evaluateLoss: fake.evaluateLoss, setActive, evalSeed: async () => [] },
+      }),
+      /evaluation-only candidate|PENDING_CANDIDATE_APPROVAL_REQUIRED|pending explicit approval/,
+      "a pending candidate must block another training run",
+    );
+
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("explicit approval validates identity, uses promotion safeguards and is idempotent", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const runOptions = {
+      ...options,
+      parentVersion: "v1051",
+      carryOptimizerFromParent: true,
+      evaluationOnly: true,
+    };
+    const out = await executeFullRun({
+      registry,
+      options: runOptions,
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const expected = {
+      pendingDecisionHash: out.pendingDecisionHash,
+      candidateVersion: pending.pendingCandidate.candidateVersion,
+      parentVersion: "v1051",
+      datasetId: pending.pendingCandidate.datasetId,
+      evaluationSetHash: pending.pendingCandidate.evaluationSetHash,
+    };
+
+    assert.equal(await registry.acquireRunLock(config.runLockStaleMs), true);
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      }),
+      /RUN.lock|another training|approval operation/i,
+    );
+    registry.releaseRunLock();
+    assert.equal(fake.calls.publish.length, 0, "contended approval must not publish");
+    assert.equal(fake.calls.activate.length, 0, "contended approval must not activate");
+    assert.equal(store.getStats().uniqueConsumed, 0, "contended approval must not consume");
+
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected: { ...expected, pendingDecisionHash: "stale" },
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      }),
+      /fingerprint|stale/i,
+    );
+    assert.equal(fake.calls.publish.length, 0, "stale approval must not publish");
+    assert.equal(fake.calls.activate.length, 0, "stale approval must not activate");
+    assert.equal(store.getStats().uniqueConsumed, 0, "stale approval must not consume");
+
+    // Simulate restart: reopen both durable stores before approval.
+    const registryDir = registry.dir;
+    const storeDir = store.dir;
+    await store.close();
+    await registry.close();
+    const registry2 = await RegistryStore.open(registryDir);
+    const store2 = await ArticleStore.open(storeDir);
+    const approved = await approvePendingCandidate({
+      registry: registry2,
+      store: store2,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected,
+      options,
+      setActive,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(approved.approved, true);
+    assert.equal(fake.calls.publish.filter((v) => v === pending.pendingCandidate.candidateVersion).length, 1);
+    assert.deepEqual(fake.calls.activate, [pending.pendingCandidate.candidateVersion]);
+    assert.ok(store2.getStats().uniqueConsumed > 0);
+    const run = registry2.getRun(out.run.runId);
+    assert.equal(run.status, "promoted");
+    assert.equal(run.activatedVersion, pending.pendingCandidate.candidateVersion);
+    const after = JSON.parse(await readFileSync(pending.manifestPath, "utf8"));
+    assert.equal(after.consumed, true);
+    assert.equal(after.settled, true);
+    assert.equal(after.activated, true);
+    assert.equal(await listPendingCandidates({ dir: options.paths.snapshots }).then((p) => p.length), 0);
+
+    const publishCount = fake.calls.publish.length;
+    const activateCount = fake.calls.activate.length;
+    const consumed = store2.getStats().uniqueConsumed;
+    const again = await approvePendingCandidate({
+      registry: registry2,
+      store: store2,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected,
+      options,
+      setActive,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(again.alreadyCommitted, true);
+    assert.equal(fake.calls.publish.length, publishCount);
+    assert.equal(fake.calls.activate.length, activateCount);
+    assert.equal(store2.getStats().uniqueConsumed, consumed);
+    assert.equal(again.manifest.pendingCandidate.candidateVersion, pending.pendingCandidate.candidateVersion);
+
+    await store2.close();
+    await registry2.close();
+  });
+});
+
+test("explicit rejection discards the candidate, defers data and never activates", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const rejected = await rejectPendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected,
+      reason: "operator rejected controlled evaluation candidate",
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(rejected.rejected, true);
+    assert.ok(fake.calls.discard.includes(pending.pendingCandidate.candidateVersion));
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    assert.ok(store.getStats().deferredFresh > 0);
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    const after = JSON.parse(await readFileSync(pending.manifestPath, "utf8"));
+    assert.equal(after.consumed, false);
+    assert.equal(after.activated, false);
+    assert.equal(after.settled, true);
+    assert.equal(await listPendingCandidates({ dir: options.paths.snapshots }).then((p) => p.length), 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("evaluation-only pending run leaves active.json byte-identical", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const activePath = path.join(options.paths.models, "active.json");
+    writeFileSync(activePath, JSON.stringify({ version: "v100", marker: "must-not-change" }, null, 2) + "\n");
+    const before = readFileSync(activePath);
+    const setActive = async (version) => {
+      fake.calls.activate.push(version);
+      writeFileSync(activePath, JSON.stringify({ version, marker: "changed" }, null, 2) + "\n");
+      return { version };
+    };
+
+    const out = await executeFullRun({
+      registry,
+      options: {
+        ...options,
+        parentVersion: "v1051",
+        carryOptimizerFromParent: true,
+        evaluationOnly: true,
+      },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+
+    assert.equal(out.run.status, "pending-decision");
+    assert.deepEqual(readFileSync(activePath), before, "active.json must remain byte-identical");
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("evaluation-only working bootstrap requires explicit approval before advancing working", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup();
+    fake.setLoss("v900", 10.04);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.equal(out.run.status, "pending-decision");
+    assert.equal(out.pendingCandidate.kind, "advance-working");
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.working.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const approved = await approvePendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected: { pendingDecisionHash: out.pendingDecisionHash },
+      options,
+      setActive,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(approved.approved, true);
+    assert.equal(fake.calls.activate.length, 0, "working approval must not move active");
+    assert.equal(fake.calls.working.includes(pending.pendingCandidate.candidateVersion), true);
+    assert.equal(fake.calls.lastGood.includes("v100"), true);
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    const run = registry.getRun(out.run.runId);
+    assert.equal(run.status, "rejected");
+    assert.equal(run.workingAdvanced, true);
+    assert.equal(run.activatedVersion, null);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("evaluation-only rejection is non-pending and preserves non-consumption provenance", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 10.2);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.equal(out.decision.decision, "rejected");
+    assert.equal(out.run.status, "rejected");
+    assert.equal(out.pendingCandidate, null);
+    assert.equal(await listPendingCandidates({ dir: options.paths.snapshots }).then((p) => p.length), 0);
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    assert.ok(store.getStats().deferredFresh > 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("pending approval resumes after an interruption after publication without re-publishing", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const manifest = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    manifest.status = "approval-in-progress";
+    manifest.approvalStarted = true;
+    manifest.published = true;
+    manifest.approvedAt = new Date().toISOString();
+    writeFileSync(pending.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+
+    const approved = await approvePendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected: { pendingDecisionHash: out.pendingDecisionHash },
+      options,
+      setActive,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(approved.approved, true);
+    assert.equal(fake.calls.publish.length, 0, "already-published candidate must not be published again");
+    assert.deepEqual(fake.calls.activate, [pending.pendingCandidate.candidateVersion]);
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    assert.equal(registry.getRun(out.run.runId).status, "promoted");
+    await store.close();
+    await registry.close();
+  });
 });

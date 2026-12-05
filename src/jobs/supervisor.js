@@ -5,6 +5,7 @@ import { preflightMaterial } from "../training/material-preflight.js";
 import { createFreshBrain } from "./fresh-brain.js";
 import { reviewPendingArticles } from "./review-pass.js";
 import { selectTrainer } from "../training/trainer-interface.js";
+import { approvePendingCandidate, listPendingCandidates, rejectPendingCandidate } from "../training/lifecycle.js";
 import { runPython } from "../brain/python-cli.js";
 import { OllamaClient } from "../services/ollama-client.js";
 import { ReviewScorer } from "../reward/reward-scorer.js";
@@ -251,7 +252,55 @@ export class JobSupervisor {
     });
   }
 
-  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, strictFreshOnly = false, minEligible } = {}) {
+  /** Durable evaluation-only candidates awaiting an explicit operator decision. */
+  async listPendingCandidates() {
+    return listPendingCandidates({ dir: config.paths.snapshots });
+  }
+
+  /** Explicitly promote an evaluation-only candidate with immutable identity checks. */
+  async approvePendingCandidate(runId, expected = {}) {
+    const trainer = this.trainerFactory(new AbortController().signal, {});
+    return approvePendingCandidate({
+      registry: this.registry,
+      store: this.store,
+      trainer,
+      runId,
+      expected,
+      options: {
+        paths: {
+          snapshots: config.paths.snapshots,
+          models: config.paths.models,
+          evaluation: config.paths.evaluation,
+          validationBanks: config.paths.validationBanks,
+        },
+      },
+      logger: this.logger,
+    });
+  }
+
+  /** Explicitly reject an evaluation-only candidate without touching active/working. */
+  async rejectPendingCandidate(runId, expected = {}, reason) {
+    const trainer = this.trainerFactory(new AbortController().signal, {});
+    return rejectPendingCandidate({
+      registry: this.registry,
+      store: this.store,
+      trainer,
+      runId,
+      expected,
+      reason,
+      options: {
+        paths: {
+          snapshots: config.paths.snapshots,
+          models: config.paths.models,
+          evaluation: config.paths.evaluation,
+          validationBanks: config.paths.validationBanks,
+        },
+      },
+      logger: this.logger,
+    });
+  }
+
+  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, strictFreshOnly = false, evaluationOnly = false, minEligible } = {}) {
     const m = mode === "continuous" ? "continuous" : "one-shot";
     return this.#start("training", {
       mode: m,
@@ -259,6 +308,7 @@ export class JobSupervisor {
         parentVersion: parentVersion ?? null,
         carryOptimizerFromParent: carryOptimizerFromParent === true,
         strictFreshOnly: strictFreshOnly === true,
+        evaluationOnly: evaluationOnly === true,
         minEligible: Number.isFinite(minEligible) ? minEligible : config.jobs.training.minEligible,
       },
     });
@@ -973,6 +1023,7 @@ export class JobSupervisor {
           parentVersion: params.parentVersion,
           carryOptimizerFromParent: params.carryOptimizerFromParent === true,
           strictFreshOnly: params.strictFreshOnly === true,
+          evaluationOnly: params.evaluationOnly === true,
           minEligible,
           logger: this.#jobLogger(jobId),
         });
