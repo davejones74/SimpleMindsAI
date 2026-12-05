@@ -728,9 +728,64 @@ test("identical raw documents contribute only once to the common-line threshold"
     assert.ok(ids.includes(out.freshArticleIds[0]));
     assert.equal(out.rows[0].corpusTextSource, "rawText");
     assert.equal(out.stats.deduplicatedArticles, 9);
+    assert.equal(out.stats.commonLineDocuments, 1);
     assert.equal(out.stats.excludedByReason?.short ?? 0, 0);
   } finally {
     await store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("near-duplicate re-crawled raw documents contribute once to common-line state", async () => {
+  const run = async (sameSource) => {
+    const dir = mkdtempSync(path.join(tmpdir(), `sma-raw-near-duplicate-${sameSource}-`));
+    const store = await ArticleStore.open(dir);
+    try {
+      const body = Array.from({ length: 20 }, (_, i) =>
+        `Steam engines convert heat into mechanical work, and sentence ${i} explains the thermodynamic cycle.`,
+      ).join("\n");
+      const ids = [];
+      for (let i = 0; i < 10; i += 1) {
+        ids.push(await seedArticle(store, {
+          text: `Short note ${i}`,
+          rawText: `${body}\nRetrieved on day ${i} by crawler build ${i}.`,
+          sourceUrl: sameSource
+            ? "https://example.org/near-duplicate-shared-source"
+            : `https://example.org/near-duplicate-source/${i}`,
+        }));
+      }
+      const out = collectRawTextRowsFromArticles(store, {
+        limit: 20,
+        includeConsumed: false,
+        replayPercent: 0,
+        validationBlocks: 0,
+        deferValidationPartition: true,
+        historicalArticleIds: null,
+        strictFreshOnly: false,
+        corpusMode: "raw-text",
+        commonLineDocs: 10,
+      });
+      return { ids, out };
+    } finally {
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  const shared = await run(true);
+  assert.equal(shared.out.rows.length, 1);
+  assert.equal(shared.out.freshArticleIds.length, 1);
+  assert.equal(shared.out.rows[0].corpusTextSource, "rawText");
+  assert.match(shared.out.rows[0].text, /Steam engines convert heat/);
+  assert.equal(shared.out.stats.commonLineDocuments, 1);
+  assert.equal(shared.out.stats.excludedByReason?.short ?? 0, 9);
+
+  const distinct = await run(false);
+  assert.equal(distinct.out.rows.length, 1);
+  assert.equal(distinct.out.freshArticleIds.length, 1);
+  assert.equal(distinct.out.rows[0].corpusTextSource, "rawText");
+  assert.match(distinct.out.rows[0].text, /Steam engines convert heat/);
+  assert.equal(distinct.out.stats.commonLineDocuments, 1);
+  assert.equal(distinct.out.stats.deduplicatedArticles, 9);
+  assert.equal(distinct.out.stats.excludedByReason?.short ?? 0, 0);
 });

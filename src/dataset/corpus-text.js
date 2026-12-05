@@ -48,22 +48,36 @@ export function sentenceRatio(text) {
   return complete / lines.length;
 }
 
-export function buildCommonLines(articles, { threshold = config.trainCorpusCommonLineDocs } = {}) {
+export function normalizedCorpusLines(rawText) {
+  const seen = new Set();
+  for (const line of decodeEntities(rawText).split(/\r?\n/)) {
+    const normalized = normalizeCorpusLine(line);
+    if (normalized.length >= 40) seen.add(normalized);
+  }
+  return seen;
+}
+
+export function countCorpusLines(articles) {
   const counts = new Map();
-  const minimum = Math.max(2, Number(threshold) || 2);
   for (const article of articles) {
     const raw = typeof article?.rawText === "string" ? article.rawText : "";
     if (!raw) continue;
-    const seen = new Set();
-    for (const line of decodeEntities(raw).split(/\r?\n/)) {
-      const normalized = normalizeCorpusLine(line);
-      if (normalized.length >= 40) seen.add(normalized);
+    for (const line of normalizedCorpusLines(raw)) {
+      counts.set(line, (counts.get(line) ?? 0) + 1);
     }
-    for (const line of seen) counts.set(line, (counts.get(line) ?? 0) + 1);
   }
+  return counts;
+}
+
+export function commonLinesFromCounts(counts, { threshold = config.trainCorpusCommonLineDocs } = {}) {
+  const minimum = Math.max(2, Number(threshold) || 2);
   const common = new Set();
   for (const [line, count] of counts) if (count >= minimum) common.add(line);
   return common;
+}
+
+export function buildCommonLines(articles, { threshold = config.trainCorpusCommonLineDocs } = {}) {
+  return commonLinesFromCounts(countCorpusLines(articles), { threshold });
 }
 
 export function cleanRawText(rawText, {

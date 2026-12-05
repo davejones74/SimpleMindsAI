@@ -11,7 +11,7 @@ import { assess as assessLanguage, detectLanguage } from "../domain/language.js"
 import { assessContentQuality, isContentEligible } from "../domain/content-quality.js";
 import { explainFocusText, LANGUAGE_MECHANICS_STRONG_TERMS, LANGUAGE_MECHANICS_WEAK_TERMS, LANGUAGE_MECHANICS_STRONG_PHRASES, COMMERCIAL_NEGATIVE_TERMS, COMMERCIAL_NEGATIVE_PHRASES, TECHNICAL_NEGATIVE_TERMS, TECHNICAL_NEGATIVE_PHRASES } from "../discovery/mission-profile.js";
 import { isTrainingProseEligible } from "../domain/training-prose.js";
-import { buildCommonLines, corpusRowForArticle } from "./corpus-text.js";
+import { commonLinesFromCounts, corpusRowForArticle, countCorpusLines, normalizedCorpusLines } from "./corpus-text.js";
 import { applyDiversityCaps, computeCorpusDiversity } from "./diversity.js";
 import { normalizeSourceUrl } from "./partition.js";
 import { canonicalSourceUrl, captureIdentity, isArchiveCapture, originalSourceUrl, publisherIdentity, sourcePublisher } from "./source-identity.js";
@@ -914,21 +914,44 @@ export function collectRawTextRowsFromArticles(
   // Common lines are a corpus-level statistic over the complete prefiltered
   // candidate population, not a provisional selection state. They are computed
   // once and do not change based on which candidates later survive selection.
-  // Identical raw documents contribute at most once: otherwise re-crawled or
-  // re-segmented copies can cross the common-line threshold by themselves and
-  // erase the only substantive row before normal content-hash deduplication.
+  // Re-crawled or re-segmented copies of one document must contribute only once:
+  // otherwise their shared body can cross the common-line threshold by itself
+  // and erase every substantive row before normal content-hash deduplication.
+  // A document is a near-duplicate contributor only when repeated lines dominate
+  // its cleaned-line character mass; otherwise genuinely different pages that
+  // merely share site boilerplate must both count toward the threshold.
+  const commonLineDuplicateCoverage = 0.7;
   const candidatePools = [...freshEligible, ...retainedPool, ...replayPool, ...validationPool];
+  const commonLineCounts = countCorpusLines(candidatePools);
+  const commonLineSignatures = new Set();
   const commonLineDocuments = [];
-  const commonLineRawHashes = new Set();
   for (const article of candidatePools) {
     const rawText = typeof article.rawText === "string" ? article.rawText : "";
     if (!rawText.trim()) continue;
-    const rawHash = contentHash(rawText);
-    if (commonLineRawHashes.has(rawHash)) continue;
-    commonLineRawHashes.add(rawHash);
+    const lines = normalizedCorpusLines(rawText);
+    if (!lines.size) continue;
+    let totalChars = 0;
+    let repeatedChars = 0;
+    const repeatedLines = [];
+    for (const line of lines) {
+      totalChars += line.length;
+      if ((commonLineCounts.get(line) ?? 0) >= 2) {
+        repeatedChars += line.length;
+        repeatedLines.push(line);
+      }
+    }
+    const repeatedCoverage = totalChars ? repeatedChars / totalChars : 0;
+    const signature = repeatedLines.length && repeatedCoverage >= commonLineDuplicateCoverage
+      ? `lines:${contentHash(repeatedLines.sort().join("\n"))}`
+      : `raw:${contentHash(rawText)}`;
+    if (commonLineSignatures.has(signature)) {
+      for (const line of lines) commonLineCounts.set(line, (commonLineCounts.get(line) ?? 1) - 1);
+      continue;
+    }
+    commonLineSignatures.add(signature);
     commonLineDocuments.push(article);
   }
-  const commonLines = buildCommonLines(commonLineDocuments, { threshold: commonLineDocs });
+  const commonLines = commonLinesFromCounts(commonLineCounts, { threshold: commonLineDocs });
   // Diagnostic population only: candidates that pass final text/language/gate
   // checks under common-line state before source suppression or content-hash
   // deduplication. It does not drive state or selection.
@@ -967,6 +990,7 @@ export function collectRawTextRowsFromArticles(
     estimatedReplayShare: 0,
     corpusMode,
     articlesConsidered: candidatePools.length,
+    commonLineDocuments: commonLineDocuments.length,
     candidatesExamined: freshEligible.length,
     finalTextEligible,
     articlesIncluded: 0,
