@@ -336,6 +336,19 @@ async function assertPendingDataStillIntact({ registry, manifest, pending, store
   }
 }
 
+async function approvalCommitProgressed({ manifest, pending, trainer }) {
+  if (manifest.published === true || manifest.activated === true || manifest.consumed === true) return true;
+  if (pending.kind === "promote-stable" && typeof trainer.resolveBaseline === "function") {
+    const active = await trainer.resolveBaseline();
+    if (active?.version === pending.candidateVersion) return true;
+  }
+  if (pending.kind === "advance-working" && typeof trainer.resolveWorking === "function") {
+    const working = await trainer.resolveWorking();
+    if (working?.version === pending.candidateVersion) return true;
+  }
+  return false;
+}
+
 function pendingContributionRecord(store, manifest, decisionOverride = null) {
   if (typeof store.recordTrainingContribution !== "function") return Promise.resolve();
   const pending = manifest.pendingCandidate ?? {};
@@ -3239,7 +3252,10 @@ export async function approvePendingCandidate({
       err.statusCode = 409;
       throw err;
     }
-    if (manifest.approvalStarted !== true || manifest.approvalCommitStarted !== true) {
+    const commitProgressed =
+      manifest.approvalStarted === true &&
+      await approvalCommitProgressed({ manifest, pending, trainer: t });
+    if (!commitProgressed) {
       await assertPendingDataStillIntact({
         registry,
         manifest,
@@ -3251,7 +3267,6 @@ export async function approvePendingCandidate({
       });
       manifest = await updateManifest(manifestPath, manifest, {
         approvalStarted: true,
-        approvalCommitStarted: true,
         status: "approval-in-progress",
         approvedAt: manifest.approvedAt ?? new Date().toISOString(),
       });
@@ -3356,8 +3371,8 @@ export async function rejectPendingCandidate({
       err.statusCode = 409;
       throw err;
     }
-    if (manifest.approvalStarted === true) {
-      const err = new Error(`run ${runId} approval already started; rejection is no longer safe`);
+    if (manifest.approvalStarted === true && await approvalCommitProgressed({ manifest, pending, trainer: t })) {
+      const err = new Error(`run ${runId} approval has already committed; rejection is no longer safe`);
       err.code = "PENDING_CANDIDATE_APPROVAL_STARTED";
       err.statusCode = 409;
       throw err;
@@ -3422,6 +3437,7 @@ async function finalizeRejectedPending({ registry, store, manifest, manifestPath
     status: "pending-rejected",
     settled: true,
     settledAt: manifest.settledAt ?? now,
+    approvalStarted: false,
     operatorDecision: "rejected",
     operatorReason,
     published: false,
@@ -3604,11 +3620,95 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
   for (const file of files) {
     const manifestPath = path.join(dir, file);
     const m = await readManifest(manifestPath);
-    if (!m || m.consumed === true || m.settled === true) continue;
+    if (!m || m.settled === true) continue;
+    const evaluationOnlyApproval = m.evaluationOnly === true && m.approvalStarted === true;
+    if (m.consumed === true && !evaluationOnlyApproval) continue;
     if (m.decision !== "promoted" && m.decision !== "rejected" && m.decision !== "inconclusive") continue;
     // Evaluation-only candidates require a separate explicit approval. Never let
-    // a generic restart/recovery sweep turn one into an automatic promotion.
-    if (m.evaluationOnly === true) continue;
+    // a generic restart/recovery sweep turn an unapproved one into an automatic
+    // promotion. Once approval has actually started committing, however, finish
+    // the idempotent tail so a restart cannot leave active/model/run inconsistent.
+    if (m.evaluationOnly === true) {
+      if (m.pendingCandidate && m.approvalStarted === true && trainer &&
+          await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer })) {
+        try {
+          if (m.consumed !== true) {
+            if (m.pendingCandidate.kind === "promote-stable") {
+              await completePromotion({
+                runId: m.runId,
+                savedManifest: m,
+                manifestPath,
+                trainer,
+                trainerResult: null,
+                options,
+                commitConsumption,
+                setActive,
+                worker,
+                consumptionIds: m.pendingCandidate.freshArticleIds ?? [],
+              });
+            } else if (m.pendingCandidate.kind === "advance-working") {
+              await completeWorkingAdvancement({
+                runId: m.runId,
+                savedManifest: m,
+                manifestPath,
+                trainer,
+                options,
+                commitConsumption,
+                logger,
+                settle: false,
+              });
+            }
+          }
+          const after = await readManifest(manifestPath);
+          if (after?.consumed === true) {
+            await finalizeApprovedPending({ registry, store, manifest: after, manifestPath, logger });
+            recovered.push({ runId: m.runId, decision: "approved", evaluationOnly: true });
+          } else {
+            logger?.error && logger.error(`[lifecycle] approved evaluation-only run ${m.runId} did not commit; left pending`);
+          }
+        } catch (err) {
+          logger?.error && logger.error(`[lifecycle] evaluation-only approval recovery of ${m.runId} failed: ${err.message}`);
+        }
+        continue;
+      }
+      if (!m.pendingCandidate && m.decision) {
+        // Crash after the decision but before the pending descriptor. Never
+        // promote; discard the stage and settle the run as failed.
+        try {
+          if (m.resultVersion && trainer && typeof trainer.discardCandidate === "function") {
+            await discardRejected(trainer, m.resultVersion, m.runId, options, logger);
+          }
+          if ((m.decision === "rejected" || m.decision === "inconclusive") && typeof store?.deferArticles === "function") {
+            await store.deferArticles(m.freshArticleIds ?? m.snapshotArticleIds ?? [], {
+              runId: m.runId,
+              reason: m.deferralReason ?? `${m.decision} by promotion gate`,
+              maxRetries: config.jobs.training.maxRejectedRetries,
+              cooldownBaseMs: config.trainDeferralCooldownBaseMs,
+              cooldownMaxMs: config.trainDeferralCooldownMaxMs,
+            });
+          }
+          await updateManifest(manifestPath, m, {
+            status: "failed",
+            settled: true,
+            consumed: false,
+            activated: false,
+            published: false,
+            error: "evaluation-only run interrupted before its pending descriptor was durable",
+          });
+          try {
+            await registry.runEvent(m.runId, {
+              status: "failed",
+              note: "evaluation-only run interrupted before pending descriptor; stage discarded, batch not promoted",
+            });
+          } catch { /* run may already be terminal */ }
+          recovered.push({ runId: m.runId, decision: "failed", evaluationOnly: true });
+        } catch (err) {
+          logger?.error && logger.error(`[lifecycle] evaluation-only pre-pending recovery of ${m.runId} failed: ${err.message}`);
+        }
+        continue;
+      }
+      continue;
+    }
     try {
       if (m.decision !== "promoted" && m.workingAdvanced === true) {
         await completeWorkingAdvancement({

@@ -1039,7 +1039,7 @@ test("evaluation-only post-pending bookkeeping failure preserves the pending can
   });
 });
 
-test("generic recovery never auto-promotes an evaluation-only pre-pending crash window", async () => {
+test("generic recovery settles but never auto-promotes an evaluation-only pre-pending crash window", async () => {
   const snapshots = tmp();
   const manifestPath = path.join(snapshots, "run-window-manifest.json");
   writeFileSync(manifestPath, JSON.stringify({
@@ -1053,26 +1053,30 @@ test("generic recovery never auto-promotes an evaluation-only pre-pending crash 
     snapshotArticleIds: ["a1"],
     freshArticleIds: ["a1"],
   }, null, 2) + "\n");
-  const calls = { publish: [], activate: [], consume: [] };
+  const calls = { publish: [], activate: [], consume: [], discard: [], defer: [] };
   const registry = await RegistryStore.open(tmp());
   const recovered = await recoverPendingPromotions({
     registry,
     trainer: {
       publishCandidate: async (version) => { calls.publish.push(version); return { version }; },
-      discardCandidate: async () => ({ discarded: true }),
+      discardCandidate: async (version) => { calls.discard.push(version); return { discarded: true }; },
     },
     store: {
       markConsumed: async (ids) => { calls.consume.push(ids); return { consumed: ids, skipped: [] }; },
-      deferArticles: async () => ({ deferred: [], retired: [], skipped: [] }),
+      deferArticles: async (ids) => { calls.defer.push(ids); return { deferred: ids, retired: [], skipped: [] }; },
     },
     setActive: async (version) => { calls.activate.push(version); return { version }; },
     options: { paths: { snapshots, models: tmp() } },
     logger: { error() {}, log() {} },
   });
-  assert.deepEqual(recovered, []);
+  assert.deepEqual(recovered, [{ runId: "run-window", decision: "failed", evaluationOnly: true }]);
   assert.deepEqual(calls.publish, [], "generic recovery must not publish an evaluation-only candidate");
   assert.deepEqual(calls.activate, [], "generic recovery must not activate an evaluation-only candidate");
   assert.deepEqual(calls.consume, [], "generic recovery must not consume an evaluation-only candidate");
+  assert.deepEqual(calls.discard, ["v2052"]);
+  const after = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(after.status, "failed");
+  assert.equal(after.settled, true);
   await registry.close();
 });
 
@@ -1262,22 +1266,109 @@ test("approval finalization converges after a crash between run close and manife
     const publishCount = fake.calls.publish.length;
     const activateCount = fake.calls.activate.length;
     const consumed = store.getStats().uniqueConsumed;
-    const retry = await approvePendingCandidate({
+    const recovered = await recoverPendingPromotions({
       registry,
       store,
       trainer: fake.trainer,
-      runId: out.run.runId,
-      expected,
-      options,
       setActive,
+      options,
       logger: { error() {}, log() {} },
     });
-    assert.equal(retry.alreadyCommitted, true);
-    assert.equal(fake.calls.publish.length, publishCount, "retry must not republish");
-    assert.equal(fake.calls.activate.length, activateCount, "retry must not reactivate");
-    assert.equal(store.getStats().uniqueConsumed, consumed, "retry must not double-consume");
+    assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "approved", evaluationOnly: true }]);
+    assert.equal(fake.calls.publish.length, publishCount, "restart recovery must not republish");
+    assert.equal(fake.calls.activate.length, activateCount, "restart recovery must not reactivate");
+    assert.equal(store.getStats().uniqueConsumed, consumed, "restart recovery must not double-consume");
     assert.equal(registry.getRun(out.run.runId).status, "promoted");
     assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("pre-publication approval failure revalidates evidence and can still be rejected", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const originalPublish = fake.trainer.publishCandidate;
+    let failOnce = true;
+    fake.trainer.publishCandidate = async (version) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("injected pre-publication publish failure");
+      }
+      return originalPublish(version);
+    };
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      }),
+      /injected pre-publication publish failure/,
+    );
+    fake.trainer.publishCandidate = originalPublish;
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+
+    const evalFile = pending.pendingCandidate.evaluationSetFile;
+    const originalEval = readFileSync(evalFile);
+    writeFileSync(evalFile, originalEval + "\n");
+    try {
+      await assert.rejects(
+        approvePendingCandidate({
+          registry,
+          store,
+          trainer: fake.trainer,
+          runId: out.run.runId,
+          expected,
+          options,
+          setActive,
+          logger: { error() {}, log() {} },
+        }),
+        /evaluation set changed/i,
+        "retry must revalidate evidence because no commit progressed",
+      );
+      const rejected = await rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        reason: "operator abandoned candidate after pre-publication failure",
+        options,
+        logger: { error() {}, log() {} },
+      });
+      assert.equal(rejected.rejected, true, "pre-publication failure must not deadlock rejection");
+      assert.equal(rejected.manifest.settled, true);
+      assert.equal(registry.getRun(out.run.runId).status, "rejected");
+      assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    } finally {
+      writeFileSync(evalFile, originalEval);
+    }
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
     await store.close();
     await registry.close();
   });
