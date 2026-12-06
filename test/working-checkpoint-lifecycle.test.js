@@ -961,6 +961,17 @@ test("promotion-scoped evaluation-only lets the working guard advance without a 
     const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`), "utf8"));
     assert.equal(manifest.evaluationOnly, true);
     assert.equal(manifest.evaluationOnlyScope, "promotion");
+    assert.equal(manifest.settled, true);
+    const secondSweep = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {}, warn() {} },
+      ignoreLiveLock: true,
+    });
+    assert.deepEqual(secondSweep, [], "a cleanly completed working run must not be re-closed on restart");
     await store.close();
     await registry.close();
   });

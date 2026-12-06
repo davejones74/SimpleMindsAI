@@ -2815,6 +2815,10 @@ export async function executeFullRun({
           `[lifecycle] run ${runId} -> pending-decision (${pendingCandidate.kind}, candidate ${trainingResult.version}); active/working/consumption unchanged`,
         );
     } else {
+      // A completed auto working advancement is fully settled: consumed, closed,
+      // and permanently marker-complete. Without this, every restart would
+      // re-close the run and rewrite completedAt even though nothing failed.
+      if (workingAccepted) await updateManifest(manifestPath, manifest, { settled: true });
       logger.log && logger.log(`[lifecycle] run ${runId} -> ${decision.decision} (delta ${fmt(decision.improvement ?? decision.delta)})`);
     }
     return {
