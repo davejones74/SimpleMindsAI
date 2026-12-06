@@ -22,6 +22,7 @@ import { decideWorkingAdvancement } from "./working-guard.js";
 import { replayShareWithinTolerance, selectReplayWithinBudget } from "./replay-budget.js";
 import { measureDocuments } from "./tokenizer-measurement.js";
 import { historicallyExposedArticleIds } from "./exposure.js";
+import { resolveStoreRoot } from "../brain/python-cli.js";
 
 /**
  * Perpetual Training lifecycle — ONE TrainingRun from cradle to grave
@@ -1310,8 +1311,9 @@ export async function executeFullRun({
       ? null
       : (trainingBaseline?.version ?? null);
     let workingOptimizerSource = null;
-    if (workingCarry && trainingBaseline?.version && config.pythonStore) {
-      const sourcePath = path.join(config.pythonStore, "_runs", `${trainingBaseline.version}.train-state.pt`);
+    if (workingCarry && trainingBaseline?.version) {
+      const storeRoot = config.pythonStore ?? resolveStoreRoot();
+      const sourcePath = path.join(storeRoot, "_runs", `${trainingBaseline.version}.train-state.pt`);
       if (existsSync(sourcePath)) {
         workingOptimizerSource = { path: sourcePath, sha256: await sha256File(sourcePath) };
       }
