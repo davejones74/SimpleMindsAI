@@ -1432,3 +1432,112 @@ test("committed stable approval recovery does not skip working advancement", asy
     await registry.close();
   });
 });
+
+test("pending recovery does not touch candidates owned by a live RUN.lock", async () => {
+  const snapshots = tmp();
+  const manifestPath = path.join(snapshots, "run-live-manifest.json");
+  writeFileSync(manifestPath, JSON.stringify({
+    runId: "run-live",
+    evaluationOnly: true,
+    decision: "promoted",
+    status: "running",
+    consumed: false,
+    settled: false,
+    resultVersion: "v3001",
+    snapshotArticleIds: ["a1"],
+    freshArticleIds: ["a1"],
+  }, null, 2) + "\n");
+  const calls = { discard: [], defer: [], publish: [], activate: [], consume: [] };
+  const registry = await RegistryStore.open(tmp());
+  assert.equal(await registry.acquireRunLock(config.runLockStaleMs), true);
+  try {
+    const recovered = await recoverPendingPromotions({
+      registry,
+      trainer: {
+        publishCandidate: async (version) => { calls.publish.push(version); return { version }; },
+        discardCandidate: async (version) => { calls.discard.push(version); return { discarded: true }; },
+      },
+      store: {
+        markConsumed: async (ids) => { calls.consume.push(ids); return { consumed: ids, skipped: [] }; },
+        deferArticles: async (ids) => { calls.defer.push(ids); return { deferred: ids, retired: [], skipped: [] }; },
+      },
+      setActive: async (version) => { calls.activate.push(version); return { version }; },
+      options: { paths: { snapshots, models: tmp() } },
+      logger: { error() {}, warn() {}, log() {} },
+    });
+    assert.deepEqual(recovered, []);
+  } finally {
+    registry.releaseRunLock();
+  }
+  assert.deepEqual(calls.discard, []);
+  assert.deepEqual(calls.defer, []);
+  assert.deepEqual(calls.publish, []);
+  assert.deepEqual(calls.activate, []);
+  assert.deepEqual(calls.consume, []);
+  const after = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(after.status, "running");
+  assert.equal(after.settled, false);
+  await registry.close();
+});
+
+test("restart recovery converges a rejection committed before manifest settle", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const originalModelEvent = registry.modelEvent.bind(registry);
+    let injected = false;
+    registry.modelEvent = async (modelId, event) => {
+      if (!injected && event?.status === "rejected") {
+        injected = true;
+        throw new Error("injected post-completeRun rejection crash");
+      }
+      return originalModelEvent(modelId, event);
+    };
+    await assert.rejects(
+      rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        reason: "operator rejected",
+        options,
+        logger: { error() {}, log() {} },
+      }),
+      /injected post-completeRun rejection crash/,
+    );
+    registry.modelEvent = originalModelEvent;
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1);
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "rejected", evaluationOnly: true }]);
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    assert.equal(registry.getModel(out.run.resultModelId).status, "rejected");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
+});

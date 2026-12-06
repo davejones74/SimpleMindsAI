@@ -492,6 +492,7 @@ export async function executeFullRun({
       logger,
       setActive,
       worker,
+      ignoreLiveLock: true,
     });
   } catch (err) {
     logger?.error && logger.error(`[lifecycle] pending-promotion recovery skipped: ${err.message}`);
@@ -3614,8 +3615,15 @@ async function recordPythonEvaluation(registry, {
  * (publish → activate → consume). Every step is a no-op when already done, so it
  * is safe to run on every start.
  */
-export async function recoverPendingPromotions({ registry, store, trainer = null, options = {}, logger = console, setActive = setActiveVersion, worker = null } = {}) {
+export async function recoverPendingPromotions({ registry, store, trainer = null, options = {}, logger = console, setActive = setActiveVersion, worker = null, ignoreLiveLock = false } = {}) {
   if (!registry) return [];
+  if (!ignoreLiveLock) {
+    const lock = typeof registry.runLockInfo === "function" ? registry.runLockInfo() : null;
+    if (lock?.held && lock.ownerAlive) {
+      logger?.warn?.("[lifecycle] pending-promotion recovery skipped: RUN.lock is held by a live process");
+      return [];
+    }
+  }
   const dir = options.paths?.snapshots ?? config.paths.snapshots;
   let files = [];
   try {
@@ -3640,6 +3648,27 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
     if (m.evaluationOnly === true) {
       if (m.pendingCandidate && m.pendingDecisionHash !== hashJson(m.pendingCandidate)) {
         logger?.error && logger.error(`[lifecycle] pending candidate fingerprint mismatch for ${m.runId}; left for inspection`);
+        continue;
+      }
+      if (m.pendingCandidate && m.approvalStarted !== true) {
+        const run = typeof registry.getRun === "function" ? registry.getRun(m.runId) : null;
+        if (run?.status === "rejected") {
+          try {
+            await finalizeRejectedPending({
+              registry,
+              store,
+              manifest: m,
+              manifestPath,
+              reason: m.operatorReason ?? "rejected pending evaluation-only candidate",
+              logger,
+            });
+            recovered.push({ runId: m.runId, decision: "rejected", evaluationOnly: true });
+          } catch (err) {
+            logger?.error && logger.error(`[lifecycle] committed rejection recovery of ${m.runId} failed: ${err.message}`);
+          }
+          continue;
+        }
+        // A durable but unapproved pending candidate remains an admission barrier.
         continue;
       }
       if (m.pendingCandidate && m.approvalStarted === true && trainer &&
