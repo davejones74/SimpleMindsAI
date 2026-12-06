@@ -947,6 +947,19 @@ test("evaluation-only rejection is non-pending and preserves non-consumption pro
     assert.equal(fake.calls.activate.length, 0);
     assert.equal(store.getStats().uniqueConsumed, 0);
     assert.ok(store.getStats().deferredFresh > 0);
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "rejected", evaluationOnly: true }]);
+    assert.equal(registry.getRun(out.run.runId).status, "rejected", "clean rejection must not be reclassified as failed");
+    const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`), "utf8"));
+    assert.equal(manifest.status, "rejected");
+    assert.equal(manifest.settled, true);
     await store.close();
     await registry.close();
   });
@@ -1588,6 +1601,49 @@ test("an unreadable pointer does not abort the pending recovery sweep", async ()
     }
     assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1);
     assert.equal(registry.getRun(out.run.runId).status, "pending-decision");
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("stable bootstrap approval can advance working when no working pointer exists", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup();
+    fake.setLoss("v900", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.equal(out.pendingCandidate.kind, "promote-stable");
+    assert.equal(out.pendingCandidate.workingSupported, true);
+    const approved = await approvePendingCandidate({
+      registry,
+      store,
+      trainer: fake.trainer,
+      runId: out.run.runId,
+      expected: { pendingDecisionHash: out.pendingDecisionHash },
+      options,
+      setActive,
+      logger: { error() {}, log() {} },
+    });
+    assert.equal(approved.approved, true);
+    assert.deepEqual(fake.calls.activate, [out.pendingCandidate.candidateVersion]);
+    assert.equal(fake.calls.working.includes(out.pendingCandidate.candidateVersion), true);
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    const run = registry.getRun(out.run.runId);
+    assert.equal(run.status, "promoted");
+    assert.equal(run.workingAdvanced, true);
+    assert.equal(run.activatedVersion, out.pendingCandidate.candidateVersion);
     await store.close();
     await registry.close();
   });

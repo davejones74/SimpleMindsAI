@@ -319,7 +319,7 @@ async function assertPendingDataStillIntact({ registry, manifest, pending, store
   if (pending.workingSupported && typeof trainer.resolveWorking === "function") {
     const working = await trainer.resolveWorking();
     const currentWorking = working?.version ?? null;
-    const bootstrap = pending.kind === "advance-working" &&
+    const bootstrap =
       currentWorking === null &&
       pending.parentVersion === pending.stableBaselineVersion;
     if (!bootstrap && currentWorking !== pending.parentVersion) {
@@ -353,6 +353,8 @@ function pendingContributionRecord(store, manifest, decisionOverride = null) {
   if (typeof store.recordTrainingContribution !== "function") return Promise.resolve();
   const pending = manifest.pendingCandidate ?? {};
   const workingApproval = pending.kind === "advance-working";
+  const stableAdvancesWorking = pending.kind === "promote-stable" && pending.workingSupported === true;
+  const workingRole = workingApproval || stableAdvancesWorking;
   const decision = decisionOverride ?? (workingApproval ? pending.decision ?? "inconclusive" : "promoted");
   return store.recordTrainingContribution({
     runId: manifest.runId,
@@ -366,9 +368,9 @@ function pendingContributionRecord(store, manifest, decisionOverride = null) {
     validationTokensSeen: pending.training?.validationTokensSeen ?? null,
     stableDecision: pending.decision ?? null,
     workingDecision: pending.workingDecision ?? null,
-    workingVersion: workingApproval ? pending.candidateVersion ?? null : null,
+    workingVersion: workingRole ? pending.candidateVersion ?? null : null,
     stableBaselineVersion: pending.stableBaselineVersion ?? null,
-    checkpointRole: workingApproval ? "working" : "stable",
+    checkpointRole: workingRole ? "working" : "stable",
   });
 }
 
@@ -3730,6 +3732,18 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         continue;
       }
       if (!m.pendingCandidate && (m.decision || m.resultVersion)) {
+        if (run && (m.decision === "rejected" || m.decision === "inconclusive") && run.status === m.decision) {
+          const settled = await updateManifest(manifestPath, m, {
+            settled: true,
+            status: m.decision,
+            consumed: false,
+            activated: false,
+            published: false,
+          });
+          recovered.push({ runId: m.runId, decision: m.decision, evaluationOnly: true });
+          void settled;
+          continue;
+        }
         // Crash after staging/decision but before the pending descriptor. Never
         // promote; discard the stage and settle the run as failed.
         try {
