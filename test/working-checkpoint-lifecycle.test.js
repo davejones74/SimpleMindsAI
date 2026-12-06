@@ -1648,3 +1648,134 @@ test("stable bootstrap approval can advance working when no working pointer exis
     await registry.close();
   });
 });
+
+test("approval cannot reverse a rejection already committed to the run ledger", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const originalModelEvent = registry.modelEvent.bind(registry);
+    let injected = false;
+    registry.modelEvent = async (modelId, event) => {
+      if (!injected && event?.status === "rejected") {
+        injected = true;
+        throw new Error("injected post-completeRun rejection crash");
+      }
+      return originalModelEvent(modelId, event);
+    };
+    await assert.rejects(
+      rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        reason: "operator rejected",
+        options,
+        logger: { error() {}, log() {} },
+      }),
+      /injected post-completeRun rejection crash/,
+    );
+    registry.modelEvent = originalModelEvent;
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1);
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      }),
+      /explicitly rejected|cannot be approved|PENDING_CANDIDATE_REJECTED/,
+    );
+    assert.equal(fake.calls.publish.length, 0);
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    assert.equal(registry.getModel(out.run.resultModelId).status, "rejected");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("rejection refuses after a candidate has been published even if activation failed", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    let failActivation = true;
+    const failingSetActive = async (version) => {
+      if (failActivation) {
+        failActivation = false;
+        throw new Error("injected activation failure");
+      }
+      return setActive(version);
+    };
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive: failingSetActive,
+        logger: { error() {}, log() {} },
+      }),
+      /injected activation failure/,
+    );
+    assert.equal(fake.calls.publish.length, 1, "publication happened before activation failure");
+    await assert.rejects(
+      rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        reason: "try to reject after publish",
+        options,
+        logger: { error() {}, log() {} },
+      }),
+      /already committed|approval/i,
+    );
+    assert.equal(fake.calls.activate.length, 0);
+    assert.equal(store.getStats().uniqueConsumed, 0);
+    await store.close();
+    await registry.close();
+  });
+});

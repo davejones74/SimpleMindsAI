@@ -3115,6 +3115,7 @@ async function completePromotion({
   // there is no `trainerResult`, so the manifest's own `published` flag is the
   // signal that the `.tmp` candidate still needs committing. Publishing an
   // already-committed version is a no-op Python-side.
+  let current = savedManifest;
   if (savedManifest.published !== true || producedStage(trainerResult, true)) {
     if (typeof trainer?.publishCandidate === "function") {
       await trainer.publishCandidate(version, {
@@ -3122,6 +3123,12 @@ async function completePromotion({
         bin: config.pythonBin ?? undefined,
       });
     }
+    // Persist publication before activation so a crash after the immutable
+    // version exists cannot be mistaken for a safe pre-commit rejection.
+    current = await updateManifest(manifestPath, current, {
+      published: true,
+      status: "approval-in-progress",
+    });
   }
   await setActive(version, {
     store: config.pythonStore ?? undefined,
@@ -3137,7 +3144,7 @@ async function completePromotion({
   }
   // Accumulate: each write must carry forward everything already recorded, or a
   // later write would drop an earlier field (the whole file is rewritten).
-  let next = await updateManifest(manifestPath, savedManifest, {
+  let next = await updateManifest(manifestPath, current, {
     resultVersion: version,
     published: true,
     activated: true,
@@ -3252,6 +3259,21 @@ export async function approvePendingCandidate({
     if (!isPendingEvaluationManifest(manifest)) {
       const err = new Error(`run ${runId} is not an evaluation-only candidate pending approval`);
       err.code = "PENDING_CANDIDATE_STATE_INVALID";
+      err.statusCode = 409;
+      throw err;
+    }
+    const currentRun = typeof registry.getRun === "function" ? registry.getRun(runId) : null;
+    if (currentRun?.status === "rejected" || manifest.operatorDecision === "rejected") {
+      await finalizeRejectedPending({
+        registry,
+        store,
+        manifest,
+        manifestPath,
+        reason: manifest.operatorReason ?? "pending candidate was already rejected",
+        logger,
+      });
+      const err = new Error(`run ${runId} was explicitly rejected and cannot be approved`);
+      err.code = "PENDING_CANDIDATE_REJECTED";
       err.statusCode = 409;
       throw err;
     }
