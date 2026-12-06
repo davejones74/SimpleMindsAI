@@ -271,7 +271,8 @@ test("first run bootstraps working from stable; stable rejects, working accepts"
 });
 
 test("second run trains from the working pointer, not the stable active model", async () => {
-  await withConfig(baseConfig, async () => {
+  const pythonStore = tmp();
+  await withConfig({ ...baseConfig, pythonStore }, async () => {
     const { registry, store, options, fake, setActive } = await setup();
     fake.setLoss("v900", 10.04);
     const first = await executeFullRun({
@@ -283,6 +284,8 @@ test("second run trains from the working pointer, not the stable active model", 
       ] },
     });
     const workingAfterFirst = first.run.workingVersion;
+    mkdirSync(path.join(pythonStore, "_runs"), { recursive: true });
+    writeFileSync(path.join(pythonStore, "_runs", `${workingAfterFirst}.train-state.pt`), "test-working-state");
     fake.setLoss("v901", 10.02);
     fake.setLoss(workingAfterFirst, 10.04);
     const second = await executeFullRun({
@@ -472,6 +475,30 @@ test("explicit parent without carry retains its existing no-carry behaviour", as
     assert.equal(configuration.carryOptimizer, false);
     assert.equal(configuration.requireParentOptimizer, false);
     assert.equal(configuration.carryRngState, false);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("working parent without optimizer state keeps the reset fallback and does not request RNG", async () => {
+  await withConfig({ ...baseConfig, pythonStore: tmp() }, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v900" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v900", 10.0);
+    fake.setLoss("v901", 10.01);
+    const out = await executeFullRun({
+      registry,
+      options,
+      deps: { store, trainer: fake.trainer, evaluateLoss: fake.evaluateLoss, setActive, evalSeed: async () => [
+        { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+        { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+      ] },
+    });
+    const configuration = fake.calls.trainConfigs.at(-1);
+    assert.equal(configuration.carryOptimizer, true);
+    assert.equal(configuration.carryRngState, false, "missing working state must not turn the reset fallback into a hard failure");
+    assert.deepEqual(out.run.optimizerCarry.carriedFields, ["optimizer"]);
+    assert.equal(out.run.optimizerCarry.rngStateRequested, false);
     await store.close();
     await registry.close();
   });

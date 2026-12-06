@@ -1316,6 +1316,10 @@ export async function executeFullRun({
         workingOptimizerSource = { path: sourcePath, sha256: await sha256File(sourcePath) };
       }
     }
+    // RNG is only meaningful alongside a carried optimizer state. When the
+    // working state is absent, preserve the existing reset-to-fresh fallback
+    // instead of turning it into a hard RNGStateError.
+    const workingRngCarry = workingCarry && Boolean(workingOptimizerSource);
     optimizerCarryRecord = carryOptimizerFromParent
       ? {
           required: true,
@@ -1349,11 +1353,11 @@ export async function executeFullRun({
             sourceVersion: trainingBaseline?.version ?? null,
             sourcePath: workingOptimizerSource?.path ?? null,
             sourceSha256: workingOptimizerSource?.sha256 ?? null,
-            rngStateRequested: true,
+            rngStateRequested: workingRngCarry,
             rngStatePresent: null,
             rngStateRestored: null,
-            rngStateSourceVersion: trainingBaseline?.version ?? null,
-            carriedFields: ["optimizer", "rngState"],
+            rngStateSourceVersion: workingRngCarry ? trainingBaseline?.version ?? null : null,
+            carriedFields: workingRngCarry ? ["optimizer", "rngState"] : ["optimizer"],
           }
         : null;
     optimizerStepSemantics = optimizerCarryRecord
@@ -1843,7 +1847,7 @@ export async function executeFullRun({
         parentVersion: trainingBaseline?.version ?? null,
         carryOptimizer: carryOptimizerFromParent || workingCarry,
         requireParentOptimizer: carryOptimizerFromParent,
-        carryRngState: carryOptimizerFromParent || workingCarry,
+        carryRngState: carryOptimizerFromParent || workingRngCarry,
         // Data-derived budget when the preflight could size the corpus; the
         // adapter falls back to its fixed legacy default when it could not.
         steps: trainingBudget?.steps ?? null,
