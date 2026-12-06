@@ -1779,3 +1779,99 @@ test("rejection refuses after a candidate has been published even if activation 
     await registry.close();
   });
 });
+
+test("durable publication blocks rejection and approval resumes safely", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const manifest = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const edited = JSON.parse(readFileSync(manifest.manifestPath, "utf8"));
+    edited.approvalStarted = true;
+    edited.status = "approval-in-progress";
+    edited.published = false;
+    writeFileSync(manifest.manifestPath, JSON.stringify(edited, null, 2) + "\n");
+    const originalPublished = fake.trainer.isCandidatePublished;
+    fake.trainer.isCandidatePublished = async (version) => version === manifest.pendingCandidate.candidateVersion;
+    try {
+      await assert.rejects(
+        rejectPendingCandidate({
+          registry,
+          store,
+          trainer: fake.trainer,
+          runId: out.run.runId,
+          expected,
+          reason: "try to reject a durably published candidate",
+          options,
+          logger: { error() {}, log() {} },
+        }),
+        /already committed|approval/i,
+      );
+      assert.equal(fake.calls.activate.length, 0);
+      assert.equal(store.getStats().uniqueConsumed, 0);
+      const approved = await approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      });
+      assert.equal(approved.approved, true);
+      assert.deepEqual(fake.calls.activate, [manifest.pendingCandidate.candidateVersion]);
+      assert.ok(store.getStats().uniqueConsumed > 0);
+      assert.equal(registry.getRun(out.run.runId).status, "promoted");
+    } finally {
+      fake.trainer.isCandidatePublished = originalPublished;
+    }
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("evaluation-only pre-pending crash without a decision is settled at recovery", async () => {
+  const snapshots = tmp();
+  const manifestPath = path.join(snapshots, "run-null-manifest.json");
+  writeFileSync(manifestPath, JSON.stringify({
+    runId: "run-null",
+    evaluationOnly: true,
+    decision: null,
+    resultVersion: null,
+    status: "running",
+    consumed: false,
+    settled: false,
+    snapshotArticleIds: ["a1"],
+    freshArticleIds: ["a1"],
+  }, null, 2) + "\n");
+  const registry = await RegistryStore.open(tmp());
+  const recovered = await recoverPendingPromotions({
+    registry,
+    trainer: { discardCandidate: async () => ({ discarded: true }) },
+    store: { markConsumed: async () => ({ consumed: [], skipped: [] }), deferArticles: async () => ({ deferred: [], retired: [], skipped: [] }) },
+    setActive: async () => ({}),
+    options: { paths: { snapshots, models: tmp() } },
+    logger: { error() {}, log() {} },
+  });
+  assert.deepEqual(recovered, [{ runId: "run-null", decision: "failed", evaluationOnly: true }]);
+  const after = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.equal(after.status, "failed");
+  assert.equal(after.settled, true);
+  await registry.close();
+});

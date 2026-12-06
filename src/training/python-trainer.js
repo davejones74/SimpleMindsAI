@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, runPython, resolveStoreRoot } from "../brain/python-cli.js";
 import { config } from "../config.js";
@@ -493,6 +494,11 @@ export function pythonTrainer({
      * Idempotent — publishing an already-committed version is a no-op — so a
      * crash between staging and publication is recovered by simply retrying.
      */
+    async isCandidatePublished(version) {
+      if (!version) return false;
+      return existsSync(path.join(root, version));
+    },
+
     async publishCandidate(version) {
       if (!version) throw new Error("pythonTrainer.publishCandidate requires a version");
       const out = await run(["publish", "--version", version], { store, bin, timeoutMs, signal });

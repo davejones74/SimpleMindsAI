@@ -180,7 +180,7 @@ export const resolvers = {
       await registry.runEvent(input.runId, { status: input.status, note: input.note ?? null });
       return toRun(registry.getRun(input.runId));
     },
-    recoverInterruptedRuns: async (_, __, { registry }) => registry.recoverStaleRuns(),
+    recoverInterruptedRuns: async (_, __, { registry }) => registry.recoverStaleRuns(10 * 60 * 1000, { manifestDir: config.paths.snapshots }),
   },
 };
 

@@ -338,6 +338,14 @@ async function assertPendingDataStillIntact({ registry, manifest, pending, store
 
 async function approvalCommitProgressed({ manifest, pending, trainer }) {
   if (manifest.published === true || manifest.activated === true || manifest.consumed === true) return true;
+  if (typeof trainer.isCandidatePublished === "function") {
+    try {
+      if (await trainer.isCandidatePublished(pending.candidateVersion)) return true;
+    } catch {
+      // fall through to the pointer checks; a durable publication is the only
+      // irreversible commit we need to detect here.
+    }
+  }
   if (pending.kind === "promote-stable" && typeof trainer.resolveBaseline === "function") {
     const active = await trainer.resolveBaseline();
     if (active?.version === pending.candidateVersion) return true;
@@ -3753,7 +3761,7 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         }
         continue;
       }
-      if (!m.pendingCandidate && (m.decision || m.resultVersion)) {
+      if (!m.pendingCandidate) {
         if (run && (m.decision === "rejected" || m.decision === "inconclusive") && run.status === m.decision) {
           const settled = await updateManifest(manifestPath, m, {
             settled: true,
