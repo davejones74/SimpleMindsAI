@@ -1940,3 +1940,59 @@ test("recovery preserves an approved working advancement whose stable gate rejec
     await registry.close();
   });
 });
+
+test("committed rejection converges even when pointer inspection is unreadable", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    const manifest = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    manifest.approvalStarted = true;
+    manifest.status = "approval-in-progress";
+    writeFileSync(pending.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await registry.completeRun(out.run.runId, {
+      status: "rejected",
+      promotionStatus: "operator-rejected",
+      note: "rejection committed before pointer inspection",
+      activatedVersion: null,
+      workingAdvanced: false,
+      workingVersion: null,
+    });
+    const originalResolveBaseline = fake.trainer.resolveBaseline;
+    fake.trainer.resolveBaseline = async () => { throw new Error("active pointer corrupt"); };
+    try {
+      const recovered = await recoverPendingPromotions({
+        registry,
+        store,
+        trainer: fake.trainer,
+        setActive,
+        options,
+        logger: { error() {}, log() {} },
+      });
+      assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "rejected", evaluationOnly: true }]);
+    } finally {
+      fake.trainer.resolveBaseline = originalResolveBaseline;
+    }
+    const after = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    assert.equal(after.status, "pending-rejected");
+    assert.equal(after.settled, true);
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
+});

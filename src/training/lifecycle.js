@@ -3694,6 +3694,22 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         try {
           commitProgressed = await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer });
         } catch (err) {
+          if (run?.status === "rejected" && m.consumed !== true) {
+            try {
+              await finalizeRejectedPending({
+                registry,
+                store,
+                manifest: m,
+                manifestPath,
+                reason: m.operatorReason ?? "rejected pending evaluation-only candidate",
+                logger,
+              });
+              recovered.push({ runId: m.runId, decision: "rejected", evaluationOnly: true });
+            } catch (finalizeErr) {
+              logger?.error && logger.error(`[lifecycle] committed rejection recovery of ${m.runId} failed: ${finalizeErr.message}`);
+            }
+            continue;
+          }
           logger?.error && logger.error(`[lifecycle] cannot inspect approval progress for ${m.runId}: ${err.message}`);
           continue;
         }
