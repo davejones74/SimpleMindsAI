@@ -781,12 +781,11 @@ test("explicit approval validates identity, uses promotion safeguards and is ide
 
 test("explicit rejection discards the candidate, defers data and never activates", async () => {
   await withConfig(baseConfig, async () => {
-    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
-    fake.setLoss("v100", 10.0);
-    fake.setLoss("v1052", 9.9);
+    const { registry, store, options, fake, setActive } = await setup();
+    fake.setLoss("v900", 10.04);
     const out = await executeFullRun({
       registry,
-      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      options: { ...options, evaluationOnly: true },
       deps: {
         store,
         trainer: fake.trainer,
@@ -799,6 +798,7 @@ test("explicit rejection discards the candidate, defers data and never activates
       },
     });
     const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    assert.equal(pending.pendingCandidate.kind, "advance-working");
     const expected = { pendingDecisionHash: out.pendingDecisionHash };
     const rejected = await rejectPendingCandidate({
       registry,
@@ -822,6 +822,11 @@ test("explicit rejection discards the candidate, defers data and never activates
     assert.equal(after.activated, false);
     assert.equal(after.settled, true);
     assert.equal(await listPendingCandidates({ dir: options.paths.snapshots }).then((p) => p.length), 0);
+    const contribution = store.listContributions().at(-1);
+    assert.equal(contribution.decision, "rejected");
+    assert.equal(contribution.workingVersion ?? null, null);
+    assert.equal(contribution.workingDecision ?? null, null);
+    assert.equal(contribution.checkpointRole ?? null, null);
     await store.close();
     await registry.close();
   });
@@ -1874,4 +1879,64 @@ test("evaluation-only pre-pending crash without a decision is settled at recover
   assert.equal(after.status, "failed");
   assert.equal(after.settled, true);
   await registry.close();
+});
+
+test("recovery preserves an approved working advancement whose stable gate rejected", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup();
+    fake.setLoss("v900", 10.04);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    assert.equal(pending.pendingCandidate.kind, "advance-working");
+    const manifest = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    manifest.approvalStarted = true;
+    manifest.status = "approval-in-progress";
+    manifest.published = true;
+    manifest.activated = false;
+    manifest.consumed = true;
+    manifest.workingAdvanced = true;
+    manifest.workingVersion = pending.pendingCandidate.candidateVersion;
+    writeFileSync(pending.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await registry.completeRun(out.run.runId, {
+      status: "rejected",
+      promotionStatus: "rejected",
+      note: "working approved; stable rejected",
+      workingAdvanced: true,
+      workingVersion: pending.pendingCandidate.candidateVersion,
+    });
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {} },
+    });
+    assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "approved", evaluationOnly: true }]);
+    const after = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    assert.equal(after.status, "rejected", "approved working advancement must not become pending-rejected");
+    assert.equal(after.settled, true);
+    assert.equal(after.workingAdvanced, true);
+    assert.equal(after.workingVersion, pending.pendingCandidate.candidateVersion);
+    assert.equal(after.operatorDecision ?? null, null);
+    const run = registry.getRun(out.run.runId);
+    assert.equal(run.status, "rejected");
+    assert.equal(run.workingAdvanced, true);
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
 });

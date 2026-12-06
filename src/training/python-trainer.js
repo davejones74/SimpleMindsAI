@@ -1,6 +1,6 @@
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import path from "node:path";
-import { REPO_ROOT, runPython, resolveStoreRoot } from "../brain/python-cli.js";
+import { REPO_ROOT, isCommittedVersion, runPython, resolveStoreRoot } from "../brain/python-cli.js";
 import { config } from "../config.js";
 import { parseTelemetryLine } from "../telemetry/training-telemetry.js";
 
@@ -496,7 +496,17 @@ export function pythonTrainer({
      */
     async isCandidatePublished(version) {
       if (!version) return false;
-      return existsSync(path.join(root, version));
+      return isCommittedVersion(root, version);
+    },
+
+    async discardUncommittedCandidate(version) {
+      if (!version) return { version, discarded: false };
+      const final = path.join(root, version);
+      if (!existsSync(final) || isCommittedVersion(root, version)) {
+        return { version, discarded: false };
+      }
+      rmSync(final, { recursive: true, force: true });
+      return { version, discarded: true };
     },
 
     async publishCandidate(version) {

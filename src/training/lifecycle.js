@@ -360,10 +360,11 @@ async function approvalCommitProgressed({ manifest, pending, trainer }) {
 function pendingContributionRecord(store, manifest, decisionOverride = null) {
   if (typeof store.recordTrainingContribution !== "function") return Promise.resolve();
   const pending = manifest.pendingCandidate ?? {};
-  const workingApproval = pending.kind === "advance-working";
-  const stableAdvancesWorking = pending.kind === "promote-stable" && pending.workingSupported === true;
+  const rejectedOverride = decisionOverride === "rejected";
+  const workingApproval = !rejectedOverride && pending.kind === "advance-working";
+  const stableAdvancesWorking = !rejectedOverride && pending.kind === "promote-stable" && pending.workingSupported === true;
   const workingRole = workingApproval || stableAdvancesWorking;
-  const decision = decisionOverride ?? (workingApproval ? pending.decision ?? "inconclusive" : "promoted");
+  const decision = decisionOverride ?? (pending.kind === "advance-working" ? pending.decision ?? "inconclusive" : "promoted");
   return store.recordTrainingContribution({
     runId: manifest.runId,
     decision,
@@ -375,10 +376,10 @@ function pendingContributionRecord(store, manifest, decisionOverride = null) {
     replayTokensSeen: pending.training?.replayTokensSeen ?? null,
     validationTokensSeen: pending.training?.validationTokensSeen ?? null,
     stableDecision: pending.decision ?? null,
-    workingDecision: pending.workingDecision ?? null,
+    workingDecision: rejectedOverride ? null : pending.workingDecision ?? null,
     workingVersion: workingRole ? pending.candidateVersion ?? null : null,
     stableBaselineVersion: pending.stableBaselineVersion ?? null,
-    checkpointRole: workingRole ? "working" : "stable",
+    checkpointRole: rejectedOverride ? null : workingRole ? "working" : "stable",
   });
 }
 
@@ -3032,11 +3033,15 @@ async function discardRejected(trainer, version, runId, options, logger) {
     `${runId}-${version}`,
   );
   try {
-    return await trainer.discardCandidate(version, {
+    const discarded = await trainer.discardCandidate(version, {
       store: config.pythonStore ?? undefined,
       bin: config.pythonBin ?? undefined,
       recordDir,
     });
+    if (typeof trainer.discardUncommittedCandidate === "function") {
+      await trainer.discardUncommittedCandidate(version);
+    }
+    return discarded;
   } catch (err) {
     logger?.error && logger.error(`[lifecycle] discard of staged ${version} failed: ${err.message}`);
     return null;
@@ -3684,7 +3689,16 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         continue;
       }
       const run = typeof registry.getRun === "function" ? registry.getRun(m.runId) : null;
-      if (m.pendingCandidate && run?.status === "rejected") {
+      let commitProgressed = false;
+      if (m.pendingCandidate && m.approvalStarted === true && trainer) {
+        try {
+          commitProgressed = await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer });
+        } catch (err) {
+          logger?.error && logger.error(`[lifecycle] cannot inspect approval progress for ${m.runId}: ${err.message}`);
+          continue;
+        }
+      }
+      if (m.pendingCandidate && run?.status === "rejected" && !commitProgressed) {
         try {
           await finalizeRejectedPending({
             registry,
@@ -3703,15 +3717,6 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
       if (m.pendingCandidate && m.approvalStarted !== true) {
         // A durable but unapproved pending candidate remains an admission barrier.
         continue;
-      }
-      let commitProgressed = false;
-      if (m.pendingCandidate && m.approvalStarted === true && trainer) {
-        try {
-          commitProgressed = await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer });
-        } catch (err) {
-          logger?.error && logger.error(`[lifecycle] cannot inspect approval progress for ${m.runId}: ${err.message}`);
-          continue;
-        }
       }
       if (m.pendingCandidate && m.approvalStarted === true && commitProgressed) {
         try {
