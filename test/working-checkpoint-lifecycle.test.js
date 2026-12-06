@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -8,6 +8,7 @@ import { ArticleStore } from "../src/storage/article-store.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
 import { approvePendingCandidate, executeFullRun, listPendingCandidates, recoverPendingPromotions, rejectPendingCandidate } from "../src/training/lifecycle.js";
 import { decideWorkingAdvancement } from "../src/training/working-guard.js";
+import { pythonTrainer } from "../src/training/python-trainer.js";
 import { config } from "../src/config.js";
 
 const tmp = () => path.join(mkdtempSync(path.join(tmpdir(), "sma-working-")));
@@ -1995,4 +1996,26 @@ test("committed rejection converges even when pointer inspection is unreadable",
     await store.close();
     await registry.close();
   });
+});
+
+test("real trainer recognizes only COMMITTED versions and cleans uncommitted finals", async () => {
+  const root = tmp();
+  const version = "v9001";
+  const final = path.join(root, version);
+  mkdirSync(final, { recursive: true });
+  writeFileSync(path.join(final, "init-manifest.json"), "{}\n");
+  writeFileSync(path.join(final, "model.safetensors"), "weights");
+  const trainer = pythonTrainer({ store: root, bin: "python3", run: async () => ({ ok: true }) });
+  assert.equal(await trainer.isCandidatePublished(version), false, "directory without COMMITTED is not publishable");
+  const cleaned = await trainer.discardUncommittedCandidate(version);
+  assert.equal(cleaned.discarded, true);
+  assert.equal(readdirSync(root).includes(version), false, "uncommitted final directory must be removable");
+
+  const committed = path.join(root, version);
+  mkdirSync(committed, { recursive: true });
+  writeFileSync(path.join(committed, "COMMITTED"), "{}\n");
+  assert.equal(await trainer.isCandidatePublished(version), true);
+  const notCleaned = await trainer.discardUncommittedCandidate(version);
+  assert.equal(notCleaned.discarded, false);
+  assert.equal(readdirSync(root).includes(version), true, "committed candidate must never be removed");
 });

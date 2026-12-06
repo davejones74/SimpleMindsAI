@@ -10,6 +10,7 @@ only once it has been promoted", which is exactly what `stage_dir`,
 from __future__ import annotations
 
 import argparse
+import os
 
 import pytest
 
@@ -63,6 +64,51 @@ def test_publish_staged_promotes_then_is_idempotent(tmp_path):
 
     again = store.publish_staged(root, "v003")
     assert again["alreadyCommitted"] is True
+
+
+def test_publish_recovers_interrupted_rename_before_committed_marker(tmp_path):
+    root = tmp_path / "models"
+    staged = _stage(root, "v003")
+    final = root / "v003"
+    # Simulate the exact crash window: rename completed, marker write did not.
+    os.replace(staged, final)
+    assert final.is_dir()
+    assert not store.is_committed(final)
+
+    out = store.publish_staged(root, "v003")
+    assert out["published"] is True
+    assert out["alreadyCommitted"] is False
+    assert out["recoveredInterruptedPublish"] is True
+    assert store.is_committed(final)
+    assert store.list_versions(root) == ["v003"]
+    # The recovery follows the same commit protocol: only the marker was absent.
+    marker = store.read_json(final / "COMMITTED")
+    assert marker["version"] == "v003"
+    assert marker["parentVersion"] == "v001"
+    assert marker["stepsCompleted"] == 7
+
+
+def test_publish_refuses_incomplete_uncommitted_final_directory(tmp_path):
+    root = tmp_path / "models"
+    final = root / "v003"
+    final.mkdir(parents=True)
+    (final / "init-manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="not a complete interrupted publication"):
+        store.publish_staged(root, "v003")
+    assert not store.is_committed(final)
+
+
+def test_publish_refuses_ambiguous_final_and_staged_directories(tmp_path):
+    root = tmp_path / "models"
+    staged = _stage(root, "v003")
+    final = root / "v003"
+    os.replace(staged, final)
+    # Both layouts exist: do not guess which one is authoritative.
+    final.rename(staged)
+    final.mkdir(parents=True)
+    (final / "init-manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="while staged data remains"):
+        store.publish_staged(root, "v003")
 
 
 def test_publish_refuses_when_nothing_was_staged(tmp_path):

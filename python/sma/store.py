@@ -361,11 +361,40 @@ def publish_staged(root: Path, version: str, payload: Optional[Dict[str, Any]] =
 
     if is_committed(final):
         return {"version": version, "published": True, "alreadyCommitted": True}
+    if final.exists() and not tmp.is_dir():
+        # Crash-recovery window: os.replace(tmp, final) succeeded, but the
+        # COMMITTED marker was never written. The directory is immutable and
+        # complete only if the staged record survived the rename. Finish the
+        # same commit protocol rather than treating this as an ordinary staged
+        # candidate or overwriting it.
+        required = [
+            final / "init-manifest.json",
+            final / "train-state.json",
+        ]
+        has_weights = (final / "model.safetensors").is_file() or (final / "model.safetensors.index.json").is_file()
+        if not all(path.is_file() for path in required) or not has_weights:
+            raise FileExistsError(
+                f"{final} exists without COMMITTED and is not a complete interrupted publication"
+            )
+        if payload is None:
+            manifest = read_json(final / "init-manifest.json")
+            state = read_json(final / "train-state.json")
+            payload = {
+                "parentVersion": manifest.get("parentVersion"),
+                "stepsCompleted": manifest.get("trainedSteps") or state.get("stepsCompleted"),
+            }
+        commit_marker(final, payload)
+        return {
+            "version": version,
+            "published": True,
+            "alreadyCommitted": False,
+            "recoveredInterruptedPublish": True,
+        }
     if not tmp.is_dir():
         raise FileNotFoundError(f"no staged candidate at {tmp}; cannot publish {version}")
     if final.exists():
         raise FileExistsError(
-            f"{final} exists but is not committed; refusing to publish over it"
+            f"{final} exists but is not committed; refusing to publish over it while staged data remains"
         )
 
     # Optimizer moments are ~8x the fp32 weights and are a run artifact, not part
