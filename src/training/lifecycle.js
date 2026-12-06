@@ -3638,9 +3638,10 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
     const manifestPath = path.join(dir, file);
     const m = await readManifest(manifestPath);
     if (!m || m.settled === true) continue;
-    const evaluationOnlyApproval = m.evaluationOnly === true && m.approvalStarted === true;
+    const evaluationOnlyManifest = m.evaluationOnly === true;
+    const evaluationOnlyApproval = evaluationOnlyManifest && m.approvalStarted === true;
     if (m.consumed === true && !evaluationOnlyApproval) continue;
-    if (m.decision !== "promoted" && m.decision !== "rejected" && m.decision !== "inconclusive") continue;
+    if (!evaluationOnlyManifest && m.decision !== "promoted" && m.decision !== "rejected" && m.decision !== "inconclusive") continue;
     // Evaluation-only candidates require a separate explicit approval. Never let
     // a generic restart/recovery sweep turn an unapproved one into an automatic
     // promotion. Once approval has actually started committing, however, finish
@@ -3650,29 +3651,37 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         logger?.error && logger.error(`[lifecycle] pending candidate fingerprint mismatch for ${m.runId}; left for inspection`);
         continue;
       }
-      if (m.pendingCandidate && m.approvalStarted !== true) {
-        const run = typeof registry.getRun === "function" ? registry.getRun(m.runId) : null;
-        if (run?.status === "rejected") {
-          try {
-            await finalizeRejectedPending({
-              registry,
-              store,
-              manifest: m,
-              manifestPath,
-              reason: m.operatorReason ?? "rejected pending evaluation-only candidate",
-              logger,
-            });
-            recovered.push({ runId: m.runId, decision: "rejected", evaluationOnly: true });
-          } catch (err) {
-            logger?.error && logger.error(`[lifecycle] committed rejection recovery of ${m.runId} failed: ${err.message}`);
-          }
-          continue;
+      const run = typeof registry.getRun === "function" ? registry.getRun(m.runId) : null;
+      if (m.pendingCandidate && run?.status === "rejected") {
+        try {
+          await finalizeRejectedPending({
+            registry,
+            store,
+            manifest: m,
+            manifestPath,
+            reason: m.operatorReason ?? "rejected pending evaluation-only candidate",
+            logger,
+          });
+          recovered.push({ runId: m.runId, decision: "rejected", evaluationOnly: true });
+        } catch (err) {
+          logger?.error && logger.error(`[lifecycle] committed rejection recovery of ${m.runId} failed: ${err.message}`);
         }
+        continue;
+      }
+      if (m.pendingCandidate && m.approvalStarted !== true) {
         // A durable but unapproved pending candidate remains an admission barrier.
         continue;
       }
-      if (m.pendingCandidate && m.approvalStarted === true && trainer &&
-          await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer })) {
+      let commitProgressed = false;
+      if (m.pendingCandidate && m.approvalStarted === true && trainer) {
+        try {
+          commitProgressed = await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer });
+        } catch (err) {
+          logger?.error && logger.error(`[lifecycle] cannot inspect approval progress for ${m.runId}: ${err.message}`);
+          continue;
+        }
+      }
+      if (m.pendingCandidate && m.approvalStarted === true && commitProgressed) {
         try {
           if (m.consumed !== true) {
             if (m.pendingCandidate.kind === "promote-stable") {
@@ -3720,8 +3729,8 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         }
         continue;
       }
-      if (!m.pendingCandidate && m.decision) {
-        // Crash after the decision but before the pending descriptor. Never
+      if (!m.pendingCandidate && (m.decision || m.resultVersion)) {
+        // Crash after staging/decision but before the pending descriptor. Never
         // promote; discard the stage and settle the run as failed.
         try {
           if (m.resultVersion && trainer && typeof trainer.discardCandidate === "function") {

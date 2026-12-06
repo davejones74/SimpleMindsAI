@@ -259,21 +259,30 @@ export class JobSupervisor {
 
   /** Restart convergence for approved/abandoned evaluation-only manifests. */
   async recoverPendingCandidates() {
-    const trainer = this.trainerFactory(new AbortController().signal, {});
-    return recoverPendingPromotions({
-      registry: this.registry,
-      store: this.store,
-      trainer,
-      options: {
-        paths: {
-          snapshots: config.paths.snapshots,
-          models: config.paths.models,
-          evaluation: config.paths.evaluation,
-          validationBanks: config.paths.validationBanks,
+    if (!(await this.registry.acquireRunLock(config.runLockStaleMs))) {
+      this.logger?.warn?.("[lifecycle] pending-candidate recovery skipped: RUN.lock held by another live process");
+      return [];
+    }
+    try {
+      const trainer = this.trainerFactory(new AbortController().signal, {});
+      return recoverPendingPromotions({
+        registry: this.registry,
+        store: this.store,
+        trainer,
+        options: {
+          paths: {
+            snapshots: config.paths.snapshots,
+            models: config.paths.models,
+            evaluation: config.paths.evaluation,
+            validationBanks: config.paths.validationBanks,
+          },
         },
-      },
-      logger: this.logger,
-    });
+        logger: this.logger,
+        ignoreLiveLock: true,
+      });
+    } finally {
+      try { this.registry.releaseRunLock(); } catch { /* already released */ }
+    }
   }
 
   /** Explicitly promote an evaluation-only candidate with immutable identity checks. */
