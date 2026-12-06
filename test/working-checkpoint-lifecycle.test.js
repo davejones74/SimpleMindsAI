@@ -958,6 +958,9 @@ test("promotion-scoped evaluation-only lets the working guard advance without a 
     assert.equal(fake.calls.activate.length, 0, "working advancement must not move active");
     assert.ok(store.getStats().uniqueConsumed > 0);
     assert.equal(out.run.workingAdvanced, true);
+    const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`), "utf8"));
+    assert.equal(manifest.evaluationOnly, true);
+    assert.equal(manifest.evaluationOnlyScope, "promotion");
     await store.close();
     await registry.close();
   });

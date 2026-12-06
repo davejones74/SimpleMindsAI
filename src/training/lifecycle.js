@@ -1692,6 +1692,7 @@ export async function executeFullRun({
       snapshotArticleIds: snapshot.rows.map((r) => r.articleId),
       freshArticleIds: snapshot.manifest.freshArticleIds ?? [],
       evaluationOnly: Boolean(evaluationOnly),
+      evaluationOnlyScope,
       strictFreshOnly,
       strictSelection: corpusStats?.strictFresh ?? null,
       strictSnapshot: corpusStats?.strictSnapshot ?? null,
