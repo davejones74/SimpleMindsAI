@@ -1349,7 +1349,11 @@ export async function executeFullRun({
             sourceVersion: trainingBaseline?.version ?? null,
             sourcePath: workingOptimizerSource?.path ?? null,
             sourceSha256: workingOptimizerSource?.sha256 ?? null,
-            carriedFields: ["optimizer"],
+            rngStateRequested: true,
+            rngStatePresent: null,
+            rngStateRestored: null,
+            rngStateSourceVersion: trainingBaseline?.version ?? null,
+            carriedFields: ["optimizer", "rngState"],
           }
         : null;
     optimizerStepSemantics = optimizerCarryRecord
@@ -1839,7 +1843,7 @@ export async function executeFullRun({
         parentVersion: trainingBaseline?.version ?? null,
         carryOptimizer: carryOptimizerFromParent || workingCarry,
         requireParentOptimizer: carryOptimizerFromParent,
-        carryRngState: carryOptimizerFromParent,
+        carryRngState: carryOptimizerFromParent || workingCarry,
         // Data-derived budget when the preflight could size the corpus; the
         // adapter falls back to its fixed legacy default when it could not.
         steps: trainingBudget?.steps ?? null,

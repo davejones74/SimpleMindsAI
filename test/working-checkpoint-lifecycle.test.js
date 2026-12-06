@@ -297,6 +297,12 @@ test("second run trains from the working pointer, not the stable active model", 
     assert.equal(second.run.parentSelection, "working");
     assert.equal(second.run.optimizerCarryMode, "working-parent");
     assert.equal(fake.calls.trainConfigs.at(-1).carryOptimizer, true);
+    assert.equal(fake.calls.trainConfigs.at(-1).carryRngState, true, "working intervals must carry RNG state too");
+    assert.deepEqual(second.run.optimizerCarry.carriedFields, ["optimizer", "rngState"]);
+    assert.equal(second.run.optimizerCarry.rngStateRequested, true);
+    assert.equal(second.run.optimizerCarry.rngStatePresent, true);
+    assert.equal(second.run.optimizerCarry.rngStateRestored, true);
+    assert.equal(second.run.optimizerCarry.rngStateUnconfirmed, false);
     assert.equal(second.run.workingVersion, "v901");
     assert.equal(fake.working, "v901");
     await store.close();
