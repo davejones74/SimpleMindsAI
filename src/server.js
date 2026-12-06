@@ -172,6 +172,14 @@ const frontier = new Frontier({ dir: config.paths.frontier });
   });
   await supervisor.init({ reconcile: true });
   try {
+    const recoveredPending = await supervisor.recoverPendingCandidates();
+    if (recoveredPending.length) {
+      console.log(`[registry] recovered pending candidate(s): ${recoveredPending.map((r) => r.runId).join(", ")}`);
+    }
+  } catch (err) {
+    console.error("[registry] pending-candidate recovery failed:", err?.message ?? err);
+  }
+  try {
     const recoveredRuns = await registry.recoverStaleRuns(10 * 60 * 1000, { manifestDir: config.paths.snapshots });
     if (recoveredRuns.length) console.log(`[registry] recovered stale run(s): ${recoveredRuns.join(", ")}`);
   } catch (err) {

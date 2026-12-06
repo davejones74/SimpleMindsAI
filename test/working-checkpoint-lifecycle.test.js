@@ -1373,3 +1373,62 @@ test("pre-publication approval failure revalidates evidence and can still be rej
     await registry.close();
   });
 });
+
+test("committed stable approval recovery does not skip working advancement", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup();
+    fake.setLoss("v900", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const pending = (await listPendingCandidates({ dir: options.paths.snapshots }))[0];
+    assert.equal(pending.pendingCandidate.kind, "promote-stable");
+    assert.equal(pending.pendingCandidate.workingSupported, true);
+    assert.equal(fake.calls.working.length, 0);
+    const candidateVersion = pending.pendingCandidate.candidateVersion;
+    const originalResolveBaseline = fake.trainer.resolveBaseline;
+    fake.trainer.resolveBaseline = async () => ({ version: candidateVersion, path: `/tmp/${candidateVersion}` });
+    const manifest = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    manifest.approvalStarted = true;
+    manifest.status = "approval-in-progress";
+    manifest.published = false;
+    manifest.activated = false;
+    manifest.consumed = false;
+    writeFileSync(pending.manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    try {
+      const recovered = await recoverPendingPromotions({
+        registry,
+        store,
+        trainer: fake.trainer,
+        setActive,
+        options,
+        logger: { error() {}, log() {} },
+      });
+      assert.deepEqual(recovered, [{ runId: out.run.runId, decision: "approved", evaluationOnly: true }]);
+    } finally {
+      fake.trainer.resolveBaseline = originalResolveBaseline;
+    }
+    assert.equal(fake.working, candidateVersion, "recovery must advance working to the approved candidate");
+    assert.ok(fake.calls.working.includes(candidateVersion));
+    assert.ok(fake.calls.lastGood.includes("v100"), "recovery must restore the previous working rollback anchor");
+    const after = JSON.parse(readFileSync(pending.manifestPath, "utf8"));
+    assert.equal(after.workingAdvanced, true);
+    assert.equal(after.workingVersion, candidateVersion);
+    assert.equal(after.activated, true);
+    assert.equal(after.settled, true);
+    assert.equal(registry.getRun(out.run.runId).status, "promoted");
+    await store.close();
+    await registry.close();
+  });
+});

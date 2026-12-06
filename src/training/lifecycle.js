@@ -3371,11 +3371,20 @@ export async function rejectPendingCandidate({
       err.statusCode = 409;
       throw err;
     }
-    if (manifest.approvalStarted === true && await approvalCommitProgressed({ manifest, pending, trainer: t })) {
-      const err = new Error(`run ${runId} approval has already committed; rejection is no longer safe`);
-      err.code = "PENDING_CANDIDATE_APPROVAL_STARTED";
-      err.statusCode = 409;
-      throw err;
+    if (manifest.approvalStarted === true) {
+      let committed = false;
+      try {
+        committed = await approvalCommitProgressed({ manifest, pending, trainer: t });
+      } catch (err) {
+        logger?.warn?.(`[lifecycle] could not prove approval commit progress for ${runId}; treating as pre-commit: ${err.message}`);
+        committed = false;
+      }
+      if (committed) {
+        const err = new Error(`run ${runId} approval has already committed; rejection is no longer safe`);
+        err.code = "PENDING_CANDIDATE_APPROVAL_STARTED";
+        err.statusCode = 409;
+        throw err;
+      }
     }
     if (!isPendingEvaluationManifest(manifest)) {
       const err = new Error(`run ${runId} is not an evaluation-only candidate pending approval`);
@@ -3629,14 +3638,25 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
     // promotion. Once approval has actually started committing, however, finish
     // the idempotent tail so a restart cannot leave active/model/run inconsistent.
     if (m.evaluationOnly === true) {
+      if (m.pendingCandidate && m.pendingDecisionHash !== hashJson(m.pendingCandidate)) {
+        logger?.error && logger.error(`[lifecycle] pending candidate fingerprint mismatch for ${m.runId}; left for inspection`);
+        continue;
+      }
       if (m.pendingCandidate && m.approvalStarted === true && trainer &&
           await approvalCommitProgressed({ manifest: m, pending: m.pendingCandidate, trainer })) {
         try {
           if (m.consumed !== true) {
             if (m.pendingCandidate.kind === "promote-stable") {
+              const approvalManifest = {
+                ...m,
+                workingAdvanced: Boolean(m.pendingCandidate.workingSupported),
+                workingVersion: m.pendingCandidate.workingSupported ? m.pendingCandidate.candidateVersion : null,
+                workingLastGoodVersion: m.pendingCandidate.workingLastGoodVersion ?? null,
+                workingMeta: m.pendingCandidate.workingMeta ?? null,
+              };
               await completePromotion({
                 runId: m.runId,
-                savedManifest: m,
+                savedManifest: approvalManifest,
                 manifestPath,
                 trainer,
                 trainerResult: null,

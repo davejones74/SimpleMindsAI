@@ -5,7 +5,7 @@ import { preflightMaterial } from "../training/material-preflight.js";
 import { createFreshBrain } from "./fresh-brain.js";
 import { reviewPendingArticles } from "./review-pass.js";
 import { selectTrainer } from "../training/trainer-interface.js";
-import { approvePendingCandidate, listPendingCandidates, rejectPendingCandidate } from "../training/lifecycle.js";
+import { approvePendingCandidate, listPendingCandidates, recoverPendingPromotions, rejectPendingCandidate } from "../training/lifecycle.js";
 import { runPython } from "../brain/python-cli.js";
 import { OllamaClient } from "../services/ollama-client.js";
 import { ReviewScorer } from "../reward/reward-scorer.js";
@@ -255,6 +255,25 @@ export class JobSupervisor {
   /** Durable evaluation-only candidates awaiting an explicit operator decision. */
   async listPendingCandidates() {
     return listPendingCandidates({ dir: config.paths.snapshots });
+  }
+
+  /** Restart convergence for approved/abandoned evaluation-only manifests. */
+  async recoverPendingCandidates() {
+    const trainer = this.trainerFactory(new AbortController().signal, {});
+    return recoverPendingPromotions({
+      registry: this.registry,
+      store: this.store,
+      trainer,
+      options: {
+        paths: {
+          snapshots: config.paths.snapshots,
+          models: config.paths.models,
+          evaluation: config.paths.evaluation,
+          validationBanks: config.paths.validationBanks,
+        },
+      },
+      logger: this.logger,
+    });
   }
 
   /** Explicitly promote an evaluation-only candidate with immutable identity checks. */
