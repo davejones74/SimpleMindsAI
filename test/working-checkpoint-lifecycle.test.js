@@ -1063,6 +1063,51 @@ test("restart recovery completes a promotion-scoped working advancement before c
   });
 });
 
+test("restart recovery closes a promotion-scoped working run committed before run close", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1051", 10.0);
+    fake.setLoss("v1052", 10.01);
+    const evalSeed = async () => [
+      { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+      { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+    ];
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true, evaluationOnlyScope: "promotion" },
+      deps: { store, trainer: fake.trainer, evaluateLoss: fake.evaluateLoss, setActive, evalSeed },
+    });
+    const manifestPath = path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`);
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    assert.equal(manifest.consumed, true);
+    assert.equal(manifest.workingAdvanced, true);
+    // Simulate a hard process death after consumption commit but before run close.
+    manifest.settled = false;
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await registry.runEvent(out.run.runId, { status: "running", note: "simulated post-consumption crash" });
+
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options,
+      logger: { error() {}, log() {}, warn() {} },
+      ignoreLiveLock: true,
+    });
+    assert.deepEqual(recovered, [{ runId: out.run.runId, decision: manifest.decision, workingAdvanced: true, evaluationOnly: true }]);
+    const after = JSON.parse(readFileSync(manifestPath, "utf8"));
+    assert.equal(after.consumed, true);
+    assert.equal(after.settled, true);
+    const run = registry.getRun(out.run.runId);
+    assert.equal(run.status, manifest.decision);
+    assert.equal(run.workingAdvanced, true);
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("evaluation-only rejection is non-pending and preserves non-consumption provenance", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });

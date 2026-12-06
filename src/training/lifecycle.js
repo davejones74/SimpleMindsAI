@@ -2875,6 +2875,7 @@ export async function executeFullRun({
                 options,
                 commitConsumption,
                 logger,
+                settle: false,
               });
             }
             const after = await readManifest(manifestPath);
@@ -2889,6 +2890,7 @@ export async function executeFullRun({
                 workingVersion: savedManifest.workingVersion ?? savedManifest.resultVersion ?? null,
                 evaluationOnly: true,
               });
+              if (after.settled !== true) await updateManifest(manifestPath, after, { settled: true });
               logger?.warn?.(`[lifecycle] recovered evaluation-only working advancement for ${runId}: ${err.message}`);
               return {
                 decision,
@@ -3719,7 +3721,9 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
     if (!m || m.settled === true) continue;
     const evaluationOnlyManifest = m.evaluationOnly === true;
     const evaluationOnlyApproval = evaluationOnlyManifest && m.approvalStarted === true;
-    if (m.consumed === true && !evaluationOnlyApproval) continue;
+    const evaluationOnlyWorkingCommit =
+      evaluationOnlyManifest && m.workingAdvanced === true && m.decision !== "promoted";
+    if (m.consumed === true && !evaluationOnlyApproval && !evaluationOnlyWorkingCommit) continue;
     if (!evaluationOnlyManifest && m.decision !== "promoted" && m.decision !== "rejected" && m.decision !== "inconclusive") continue;
     // Evaluation-only candidates require a separate explicit approval. Never let
     // a generic restart/recovery sweep turn an unapproved one into an automatic
@@ -3835,6 +3839,7 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
               options,
               commitConsumption,
               logger,
+              settle: false,
             });
           }
           const after = await readManifest(manifestPath);
@@ -3849,6 +3854,7 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
               workingVersion: m.workingVersion ?? m.resultVersion ?? null,
               evaluationOnly: true,
             });
+            if (after.settled !== true) await updateManifest(manifestPath, after, { settled: true });
             recovered.push({ runId: m.runId, decision: m.decision, workingAdvanced: true, evaluationOnly: true });
           } else {
             logger?.error && logger.error(`[lifecycle] evaluation-only working recovery of ${m.runId} did not commit consumption; left for inspection`);
