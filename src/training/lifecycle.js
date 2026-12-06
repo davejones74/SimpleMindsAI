@@ -258,6 +258,9 @@ async function assertPendingDataStillIntact({ registry, manifest, pending, store
   if (!run || run.datasetId !== pending.datasetId || run.datasetVersion !== pending.datasetVersion) {
     fail("PENDING_RUN_DATASET_MISMATCH", "run dataset identity does not match the pending candidate");
   }
+  if (!existsSync(pending.datasetFile)) {
+    fail("PENDING_SNAPSHOT_MISSING", "immutable training snapshot is missing");
+  }
   const snapshotFileHash = computeFileHash(pending.datasetFile);
   if (snapshotFileHash !== pending.snapshotFileHash) {
     fail("PENDING_SNAPSHOT_CHANGED", "immutable training snapshot hash changed after the candidate was evaluated");
@@ -3030,6 +3033,7 @@ async function completeWorkingAdvancement({
   options,
   commitConsumption,
   logger,
+  settle = true,
 }) {
   const version = savedManifest.workingVersion ?? savedManifest.resultVersion ?? null;
   if (!version) {
@@ -3057,7 +3061,7 @@ async function completeWorkingAdvancement({
     consumed: true,
     published: true,
     activated: false,
-    settled: true,
+    settled: settle,
     workingAdvanced: true,
     workingVersion: version,
   });
@@ -3138,22 +3142,6 @@ async function finalizeApprovedPending({ registry, store, manifest, manifestPath
   const workingApproval = pending.kind === "advance-working";
   const finalStatus = workingApproval ? pending.decision ?? "inconclusive" : "promoted";
   const now = new Date().toISOString();
-  const settled = await updateManifest(manifestPath, manifest, {
-    evaluationOnly: true,
-    approvalStarted: true,
-    settled: true,
-    status: finalStatus,
-    approvedAt: manifest.approvedAt ?? now,
-    settledAt: manifest.settledAt ?? now,
-    consumed: true,
-    activated: !workingApproval,
-    workingAdvanced: workingApproval ? true : Boolean(pending.workingSupported),
-    workingVersion: pending.workingSupported ? pending.candidateVersion : null,
-    workingLastGoodVersion: pending.workingLastGoodVersion ?? null,
-    workingMeta: pending.workingMeta ?? null,
-    activatedVersion: workingApproval ? null : pending.candidateVersion,
-    published: true,
-  });
   await registry.completeRun(manifest.runId, {
     status: finalStatus,
     promotionStatus: workingApproval ? pending.decision : "promoted",
@@ -3180,11 +3168,26 @@ async function finalizeApprovedPending({ registry, store, manifest, manifestPath
     });
   }
   try {
-    await pendingContributionRecord(store, settled);
+    await pendingContributionRecord(store, manifest);
   } catch (err) {
     logger?.warn?.(`[lifecycle] approved pending contribution record failed: ${err.message}`);
   }
-  return settled;
+  return updateManifest(manifestPath, manifest, {
+    evaluationOnly: true,
+    approvalStarted: true,
+    settled: true,
+    status: finalStatus,
+    approvedAt: manifest.approvedAt ?? now,
+    settledAt: manifest.settledAt ?? now,
+    consumed: true,
+    activated: !workingApproval,
+    workingAdvanced: workingApproval ? true : Boolean(pending.workingSupported),
+    workingVersion: pending.workingSupported ? pending.candidateVersion : null,
+    workingLastGoodVersion: pending.workingLastGoodVersion ?? null,
+    workingMeta: pending.workingMeta ?? null,
+    activatedVersion: workingApproval ? null : pending.candidateVersion,
+    published: true,
+  });
 }
 
 /**
@@ -3214,6 +3217,7 @@ export async function approvePendingCandidate({
   if (!(await registry.acquireRunLock(config.runLockStaleMs))) {
     const err = new Error("cannot approve pending candidate: another training or approval operation holds RUN.lock");
     err.code = "RUN_LOCK_HELD";
+    err.statusCode = 409;
     throw err;
   }
   try {
@@ -3235,7 +3239,7 @@ export async function approvePendingCandidate({
       err.statusCode = 409;
       throw err;
     }
-    if (manifest.approvalStarted !== true) {
+    if (manifest.approvalStarted !== true || manifest.approvalCommitStarted !== true) {
       await assertPendingDataStillIntact({
         registry,
         manifest,
@@ -3247,8 +3251,9 @@ export async function approvePendingCandidate({
       });
       manifest = await updateManifest(manifestPath, manifest, {
         approvalStarted: true,
+        approvalCommitStarted: true,
         status: "approval-in-progress",
-        approvedAt: new Date().toISOString(),
+        approvedAt: manifest.approvedAt ?? new Date().toISOString(),
       });
     }
     if (pending.kind === "promote-stable") {
@@ -3280,6 +3285,7 @@ export async function approvePendingCandidate({
         options,
         commitConsumption,
         logger,
+        settle: false,
       });
     } else {
       const err = new Error(`unknown pending candidate kind ${pending.kind}`);
@@ -3321,6 +3327,7 @@ export async function rejectPendingCandidate({
   if (!(await registry.acquireRunLock(config.runLockStaleMs))) {
     const err = new Error("cannot reject pending candidate: another training or approval operation holds RUN.lock");
     err.code = "RUN_LOCK_HELD";
+    err.statusCode = 409;
     throw err;
   }
   try {
@@ -3333,7 +3340,15 @@ export async function rejectPendingCandidate({
     }
     const pending = assertExpectedPendingIdentity(manifest, expected);
     if (manifest.status === "pending-rejected" && manifest.operatorDecision === "rejected" && manifest.settled === true) {
-      return { rejected: true, alreadyRejected: true, runId, pendingCandidate: pending, manifest };
+      const converged = await finalizeRejectedPending({
+        registry,
+        store,
+        manifest,
+        manifestPath,
+        reason: manifest.operatorReason ?? reason,
+        logger,
+      });
+      return { rejected: true, alreadyRejected: true, runId, pendingCandidate: pending, manifest: converged };
     }
     if (manifest.consumed === true || manifest.settled === true) {
       const err = new Error(`run ${runId} is already settled and cannot be rejected`);
@@ -3353,15 +3368,10 @@ export async function rejectPendingCandidate({
       err.statusCode = 409;
       throw err;
     }
-    await assertPendingDataStillIntact({
-      registry,
-      manifest,
-      pending,
-      store,
-      trainer: t,
-      evalDir: options.paths?.evaluation,
-      validationBanksDir: options.paths?.validationBanks ?? config.paths.validationBanks,
-    });
+    // Rejection is always safe: it does not publish, activate or consume. It
+    // validates only the durable pending fingerprint, never mutable evidence
+    // (an eval-set change or validation-bank rotation must not deadlock the
+    // admission barrier).
     await discardRejected(t, pending.candidateVersion, runId, options, logger);
     if (typeof store.deferArticles === "function") {
       await store.deferArticles(pending.freshArticleIds ?? [], {
@@ -3372,41 +3382,55 @@ export async function rejectPendingCandidate({
         cooldownMaxMs: config.trainDeferralCooldownMaxMs,
       });
     }
-    const now = new Date().toISOString();
-    manifest = await updateManifest(manifestPath, manifest, {
-      status: "pending-rejected",
-      settled: true,
-      settledAt: now,
-      operatorDecision: "rejected",
-      operatorReason: reason,
-      published: false,
-      activated: false,
-      consumed: false,
-      workingAdvanced: false,
-      workingVersion: null,
-      activatedVersion: null,
+    const settled = await finalizeRejectedPending({
+      registry,
+      store,
+      manifest,
+      manifestPath,
+      reason,
+      logger,
     });
-    await registry.completeRun(runId, {
-      status: "rejected",
-      promotionStatus: "operator-rejected",
-      note: reason,
-      activatedVersion: null,
-      workingAdvanced: false,
-      workingVersion: null,
-    });
-    const currentModel = typeof registry.getModel === "function" ? registry.getModel(pending.candidateModelId) : null;
-    if (currentModel?.status !== "rejected") {
-      await registry.modelEvent(pending.candidateModelId, { status: "rejected", note: reason });
-    }
-    try {
-      await pendingContributionRecord(store, manifest, "rejected");
-    } catch (err) {
-      logger?.warn?.(`[lifecycle] rejected pending contribution record failed: ${err.message}`);
-    }
-    return { rejected: true, runId, pendingCandidate: pending, manifest };
+    return { rejected: true, runId, pendingCandidate: pending, manifest: settled };
   } finally {
     try { registry.releaseRunLock(); } catch { /* already released */ }
   }
+}
+
+async function finalizeRejectedPending({ registry, store, manifest, manifestPath, reason, logger = console }) {
+  const pending = manifest.pendingCandidate;
+  if (!pending) throw new Error("rejected pending candidate is missing its durable descriptor");
+  const operatorReason = reason ?? manifest.operatorReason ?? "operator rejected pending evaluation-only candidate";
+  await registry.completeRun(manifest.runId, {
+    status: "rejected",
+    promotionStatus: "operator-rejected",
+    note: operatorReason,
+    activatedVersion: null,
+    workingAdvanced: false,
+    workingVersion: null,
+  });
+  const currentModel = typeof registry.getModel === "function" ? registry.getModel(pending.candidateModelId) : null;
+  if (currentModel?.status !== "rejected") {
+    await registry.modelEvent(pending.candidateModelId, { status: "rejected", note: operatorReason });
+  }
+  try {
+    await pendingContributionRecord(store, manifest, "rejected");
+  } catch (err) {
+    logger?.warn?.(`[lifecycle] rejected pending contribution record failed: ${err.message}`);
+  }
+  const now = new Date().toISOString();
+  return updateManifest(manifestPath, manifest, {
+    status: "pending-rejected",
+    settled: true,
+    settledAt: manifest.settledAt ?? now,
+    operatorDecision: "rejected",
+    operatorReason,
+    published: false,
+    activated: false,
+    consumed: false,
+    workingAdvanced: false,
+    workingVersion: null,
+    activatedVersion: null,
+  });
 }
 
 /**

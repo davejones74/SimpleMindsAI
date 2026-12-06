@@ -1113,39 +1113,171 @@ test("approval refuses changed evaluation identities and repeated rejection is i
         }),
         /evaluation set changed/i,
       );
+      assert.equal(fake.calls.publish.length, 0);
+      assert.equal(fake.calls.activate.length, 0);
+      assert.equal(store.getStats().uniqueConsumed, 0);
+
+      const rejected = await rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected: { pendingDecisionHash: out.pendingDecisionHash },
+        reason: "operator rejected after evidence review",
+        options,
+        logger: { error() {}, log() {} },
+      });
+      assert.equal(rejected.rejected, true, "rejection must still be possible after evidence drift");
+      const again = await rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected: { pendingDecisionHash: out.pendingDecisionHash },
+        reason: "operator rejected after evidence review",
+        options,
+        logger: { error() {}, log() {} },
+      });
+      assert.equal(again.alreadyRejected, true);
+      assert.equal(again.manifest.settled, true);
+      assert.equal(fake.calls.publish.length, 0);
+      assert.equal(fake.calls.activate.length, 0);
+      assert.equal(store.getStats().uniqueConsumed, 0);
     } finally {
       writeFileSync(evalFile, original);
     }
-    assert.equal(fake.calls.publish.length, 0);
-    assert.equal(fake.calls.activate.length, 0);
-    assert.equal(store.getStats().uniqueConsumed, 0);
+    await store.close();
+    await registry.close();
+  });
+});
 
-    const rejected = await rejectPendingCandidate({
+test("rejection converges after a crash between manifest settle and registry updates", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const originalCompleteRun = registry.completeRun.bind(registry);
+    let injected = false;
+    registry.completeRun = async (runId, patch = {}) => {
+      if (!injected && patch.status === "rejected") {
+        injected = true;
+        throw new Error("injected rejection finalize crash");
+      }
+      return originalCompleteRun(runId, patch);
+    };
+    await assert.rejects(
+      rejectPendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        reason: "operator rejected",
+        options,
+        logger: { error() {}, log() {} },
+      }),
+      /injected rejection finalize crash/,
+    );
+    registry.completeRun = originalCompleteRun;
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1, "unsettled rejection must remain visible");
+    const retry = await rejectPendingCandidate({
       registry,
       store,
       trainer: fake.trainer,
       runId: out.run.runId,
-      expected: { pendingDecisionHash: out.pendingDecisionHash },
-      reason: "operator rejected after evidence review",
+      expected,
+      reason: "operator rejected",
       options,
       logger: { error() {}, log() {} },
     });
-    assert.equal(rejected.rejected, true);
-    const again = await rejectPendingCandidate({
+    assert.equal(retry.rejected, true);
+    assert.equal(retry.manifest.settled, true);
+    assert.equal(registry.getRun(out.run.runId).status, "rejected");
+    assert.equal(registry.getModel(out.run.resultModelId).status, "rejected");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("approval finalization converges after a crash between run close and manifest settle", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1052", 9.9);
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, parentVersion: "v1051", carryOptimizerFromParent: true, evaluationOnly: true },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    const expected = { pendingDecisionHash: out.pendingDecisionHash };
+    const originalCompleteRun = registry.completeRun.bind(registry);
+    let injected = false;
+    registry.completeRun = async (runId, patch = {}) => {
+      if (!injected && patch.status === "promoted") {
+        injected = true;
+        throw new Error("injected approval finalize crash");
+      }
+      return originalCompleteRun(runId, patch);
+    };
+    await assert.rejects(
+      approvePendingCandidate({
+        registry,
+        store,
+        trainer: fake.trainer,
+        runId: out.run.runId,
+        expected,
+        options,
+        setActive,
+        logger: { error() {}, log() {} },
+      }),
+      /injected approval finalize crash/,
+    );
+    registry.completeRun = originalCompleteRun;
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 1, "committed approval must remain visible until finalized");
+    const publishCount = fake.calls.publish.length;
+    const activateCount = fake.calls.activate.length;
+    const consumed = store.getStats().uniqueConsumed;
+    const retry = await approvePendingCandidate({
       registry,
       store,
       trainer: fake.trainer,
       runId: out.run.runId,
-      expected: { pendingDecisionHash: out.pendingDecisionHash },
-      reason: "operator rejected after evidence review",
+      expected,
       options,
+      setActive,
       logger: { error() {}, log() {} },
     });
-    assert.equal(again.alreadyRejected, true);
-    assert.equal(again.manifest.settled, true);
-    assert.equal(fake.calls.publish.length, 0);
-    assert.equal(fake.calls.activate.length, 0);
-    assert.equal(store.getStats().uniqueConsumed, 0);
+    assert.equal(retry.alreadyCommitted, true);
+    assert.equal(fake.calls.publish.length, publishCount, "retry must not republish");
+    assert.equal(fake.calls.activate.length, activateCount, "retry must not reactivate");
+    assert.equal(store.getStats().uniqueConsumed, consumed, "retry must not double-consume");
+    assert.equal(registry.getRun(out.run.runId).status, "promoted");
+    assert.equal((await listPendingCandidates({ dir: options.paths.snapshots })).length, 0);
     await store.close();
     await registry.close();
   });
