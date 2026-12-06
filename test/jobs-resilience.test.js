@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ArticleStore } from "../src/storage/article-store.js";
@@ -249,6 +249,114 @@ test("continuous training respects the max-runtime guard", async () => {
     await store.close();
   } finally {
     config.jobs.maxRuntimeMs = prevMax;
+    config.jobs.pollIntervalMs = prevPoll;
+  }
+});
+
+test("per-job max runtime bounds a continuous session independently of the global guard", async () => {
+  const prevMax = config.jobs.maxRuntimeMs;
+  const prevPoll = config.jobs.pollIntervalMs;
+  config.jobs.maxRuntimeMs = 0;
+  config.jobs.pollIntervalMs = 5;
+  try {
+    const store = reusableStore(await seededStore(3), 3);
+    const registry = await RegistryStore.open(tmp());
+    let fakeNow = 0;
+    const factory = rejectingTrainerFactory();
+    const sup = new JobSupervisor({
+      store,
+      registry,
+      dir: tmp(),
+      clock: () => fakeNow,
+      trainerFactory: () => {
+        const t = factory();
+        const inner = t.train;
+        t.train = async (args) => { const r = await inner(args); fakeNow = 10_000; return r; };
+        return t;
+      },
+      trainingDeps: {
+        paths: { snapshots: tmp(), models: tmp(), plans: tmp(), evaluation: tmp() },
+        evalSeed: async () => EVAL_SEED,
+        evaluateLoss: rejectingEval,
+        setActive: async () => ({}),
+      },
+    });
+    await sup.init({ reconcile: false });
+
+    const job = await sup.startTraining({ mode: "continuous", minEligible: 1, maxRuntimeMs: 1000 });
+    assert.equal(job.params.maxRuntimeMs, 1000);
+    assert.ok(job.params.sessionStartedAt);
+    const done = await waitTerminal(sup, job.jobId);
+    assert.equal(done.result.outcome, "max-runtime");
+    assert.equal(done.result.runs, 1);
+
+    await sup.close();
+    await registry.close();
+    await store.close();
+  } finally {
+    config.jobs.maxRuntimeMs = prevMax;
+    config.jobs.pollIntervalMs = prevPoll;
+  }
+});
+
+test("continuous training waits for an evaluation-only candidate approval instead of failing", async () => {
+  const prevPoll = config.jobs.pollIntervalMs;
+  config.jobs.pollIntervalMs = 5;
+  const snapshots = tmp();
+  try {
+    const store = reusableStore(await seededStore(3), 3);
+    const registry = await RegistryStore.open(tmp());
+    const jobDir = tmp();
+    writeFileSync(path.join(snapshots, "run-test-pending-manifest.json"), JSON.stringify({
+      runId: "run-test-pending",
+      evaluationOnly: true,
+      settled: false,
+      status: "pending-decision",
+      pendingDecisionHash: "test-pending-hash",
+      pendingCandidate: {
+        kind: "promote-stable",
+        candidateVersion: "v999",
+        parentVersion: "v001",
+      },
+    }, null, 2));
+    let trainCalls = 0;
+    const factory = rejectingTrainerFactory();
+    const sup = new JobSupervisor({
+      store,
+      registry,
+      dir: jobDir,
+      trainerFactory: () => {
+        const t = factory();
+        const inner = t.train;
+        t.train = async (args) => { trainCalls += 1; return inner(args); };
+        return t;
+      },
+      trainingDeps: {
+        paths: { snapshots, models: tmp(), plans: tmp(), evaluation: tmp() },
+        evalSeed: async () => EVAL_SEED,
+        evaluateLoss: rejectingEval,
+        setActive: async () => ({}),
+      },
+    });
+    await sup.init({ reconcile: false });
+
+    const job = await sup.startTraining({ mode: "continuous", minEligible: 1 });
+    await waitFor(() => sup.getJob(job.jobId).phase === "waiting-for-candidate-approval", 5000);
+    const live = sup.getJob(job.jobId);
+    assert.equal(live.terminal, false, "pending approval must not terminate continuous learning");
+    assert.equal(trainCalls, 0, "no training may start while approval is pending");
+
+    await sup.stop(job.jobId);
+    const done = await waitTerminal(sup, job.jobId);
+    assert.equal(done.result.outcome, "stopped");
+    const events = readFileSync(path.join(jobDir, "job-events.ndjson"), "utf8")
+      .split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+    assert.ok(events.some((e) => e.phase === "waiting-for-candidate-approval"));
+
+    await sup.close();
+    await registry.close();
+    await store.close();
+  } finally {
     config.jobs.pollIntervalMs = prevPoll;
   }
 });

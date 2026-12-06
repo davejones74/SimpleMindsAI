@@ -413,6 +413,7 @@ export async function executeFullRun({
   // run consumes no articles because there are no fresh ids.
   const corpusOnly = options.allowCorpusOnly === true;
   const evaluationOnly = options.evaluationOnly === true;
+  const evaluationOnlyScope = options.evaluationOnlyScope === "promotion" ? "promotion" : "all";
   const validationPolicy = options.validationPolicy ?? config.trainValidationPolicy;
   const requireProspectiveValidation = options.requireProspectiveValidation ?? config.trainValidationRequireProspective;
   const corpusPolicy = corpusOnly ? "accumulated-reviewed-corpus" : "fresh-delta";
@@ -2330,7 +2331,8 @@ export async function executeFullRun({
 
     let pendingCandidate = null;
     let pendingDecisionHash = null;
-    if (evaluationOnly && (decision.decision === "promoted" || workingAccepted)) {
+    const deferWorkingAdvance = evaluationOnlyScope !== "promotion";
+    if (evaluationOnly && (decision.decision === "promoted" || (workingAccepted && deferWorkingAdvance))) {
       const kind = decision.decision === "promoted" ? "promote-stable" : "advance-working";
       const activeNow = pythonMode && typeof t.resolveBaseline === "function" ? await t.resolveBaseline() : null;
       pendingCandidate = {
@@ -2411,6 +2413,7 @@ export async function executeFullRun({
       manifest = await updateManifest(manifestPath, manifest, {
         status: PENDING_DECISION_STATUS,
         evaluationOnly: true,
+        evaluationOnlyScope,
         pendingCandidate,
         pendingDecisionHash,
         pendingDecisionAt: pendingCandidate.createdAt,

@@ -1003,7 +1003,9 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       carryOptimizerFromParent: req.body?.carryOptimizerFromParent === true,
       strictFreshOnly: req.body?.strictFreshOnly === true,
       evaluationOnly: req.body?.evaluationOnly === true,
+      evaluationOnlyScope: req.body?.evaluationOnlyScope === "promotion" ? "promotion" : "all",
       minEligible: req.body?.minEligible,
+      maxRuntimeMs: req.body?.maxRuntimeMs,
     });
     ok(res, { job });
   }));

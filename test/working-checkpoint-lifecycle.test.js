@@ -926,6 +926,43 @@ test("evaluation-only working bootstrap requires explicit approval before advanc
   });
 });
 
+test("promotion-scoped evaluation-only lets the working guard advance without a pending decision", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1051", 10.0);
+    fake.setLoss("v1052", 10.01);
+    const out = await executeFullRun({
+      registry,
+      options: {
+        ...options,
+        evaluationOnly: true,
+        evaluationOnlyScope: "promotion",
+      },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.notEqual(out.decision.decision, "promoted");
+    assert.equal(out.run.workingDecision, "accepted");
+    assert.equal(out.pendingCandidate, null);
+    assert.equal(await listPendingCandidates({ dir: options.paths.snapshots }).then((p) => p.length), 0);
+    assert.equal(fake.calls.working.includes("v1052"), true);
+    assert.equal(fake.calls.activate.length, 0, "working advancement must not move active");
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    assert.equal(out.run.workingAdvanced, true);
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("evaluation-only rejection is non-pending and preserves non-consumption provenance", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });

@@ -328,8 +328,18 @@ export class JobSupervisor {
     });
   }
 
-  async startTraining({ mode = "one-shot", parentVersion = null, carryOptimizerFromParent = false, strictFreshOnly = false, evaluationOnly = false, minEligible } = {}) {
+  async startTraining({
+    mode = "one-shot",
+    parentVersion = null,
+    carryOptimizerFromParent = false,
+    strictFreshOnly = false,
+    evaluationOnly = false,
+    evaluationOnlyScope = "all",
+    minEligible,
+    maxRuntimeMs,
+  } = {}) {
     const m = mode === "continuous" ? "continuous" : "one-shot";
+    const bounded = Number.isFinite(maxRuntimeMs) && maxRuntimeMs >= 0;
     return this.#start("training", {
       mode: m,
       params: {
@@ -337,7 +347,9 @@ export class JobSupervisor {
         carryOptimizerFromParent: carryOptimizerFromParent === true,
         strictFreshOnly: strictFreshOnly === true,
         evaluationOnly: evaluationOnly === true,
+        evaluationOnlyScope: evaluationOnlyScope === "promotion" ? "promotion" : "all",
         minEligible: Number.isFinite(minEligible) ? minEligible : config.jobs.training.minEligible,
+        ...(bounded ? { maxRuntimeMs, sessionStartedAt: new Date(this.clock()).toISOString() } : {}),
       },
     });
   }
@@ -915,20 +927,25 @@ export class JobSupervisor {
   async #runTraining(job, params, base) {
     const { jobId } = job;
     const minEligible = params.minEligible;
+    const maxRuntimeMs = Number.isFinite(params.maxRuntimeMs) && params.maxRuntimeMs >= 0
+      ? params.maxRuntimeMs
+      : config.jobs.maxRuntimeMs;
+    const persistedStart = Date.parse(params.sessionStartedAt ?? "");
+    const startedAt = Number.isFinite(persistedStart) ? persistedStart : this.clock();
+    const runtimeExceeded = () => maxRuntimeMs > 0 && this.clock() - startedAt >= maxRuntimeMs;
     let last = null;
     let runs = 0;
     let consecutiveRejections = 0;
     let lastLockNote = null;
     let lastMaterialWaitKey = null;
     let lastNetworkReason = null;
-    const startedAt = this.clock();
     for (;;) {
       if (this.#shouldStop(jobId)) break;
-      if (this.#runtimeExceeded(startedAt)) {
+      if (runtimeExceeded()) {
         await this.#safeEvent(jobId, {
           status: JOB_STATUS.RUNNING,
           phase: "max-runtime",
-          note: `stopping: job runtime exceeded JOBS_MAX_RUNTIME_MS (${config.jobs.maxRuntimeMs} ms)`,
+          note: `stopping: job runtime exceeded ${maxRuntimeMs} ms`,
         });
         return { outcome: "max-runtime", runs, ...(last ?? {}) };
       }
@@ -1052,6 +1069,7 @@ export class JobSupervisor {
           carryOptimizerFromParent: params.carryOptimizerFromParent === true,
           strictFreshOnly: params.strictFreshOnly === true,
           evaluationOnly: params.evaluationOnly === true,
+          evaluationOnlyScope: params.evaluationOnlyScope === "promotion" ? "promotion" : "all",
           minEligible,
           logger: this.#jobLogger(jobId),
         });
@@ -1082,6 +1100,23 @@ export class JobSupervisor {
               minUniqueTokens: err.minUniqueTokens ?? null,
               blockCount: err.blockCount ?? null,
               replayShare: err.replayShare ?? null,
+            },
+          });
+          await this.#gate(jobId, config.jobs.pollIntervalMs);
+          continue;
+        }
+        // An evaluation-only candidate awaiting the operator's separate decision
+        // is a normal pause for a continuous learning session, not a failure.
+        // Acquisition/review keep running; training resumes after the decision.
+        if (err?.code === "PENDING_CANDIDATE_APPROVAL_REQUIRED" && job.mode !== "one-shot") {
+          await this.#safeEvent(jobId, {
+            status: JOB_STATUS.WAITING,
+            phase: "waiting-for-candidate-approval",
+            note: err.message,
+            meta: {
+              waitingReason: "pending-candidate-approval",
+              pendingRunId: err.runId ?? null,
+              pendingDecisionHash: err.pendingDecisionHash ?? null,
             },
           });
           await this.#gate(jobId, config.jobs.pollIntervalMs);
@@ -1164,11 +1199,11 @@ export class JobSupervisor {
         }
         if (this.#shouldStop(jobId)) break;
       }
-      if (this.#runtimeExceeded(startedAt)) {
+      if (runtimeExceeded()) {
         await this.#safeEvent(jobId, {
           status: JOB_STATUS.RUNNING,
           phase: "max-runtime",
-          note: `stopping: job runtime exceeded JOBS_MAX_RUNTIME_MS (${config.jobs.maxRuntimeMs} ms)`,
+          note: `stopping: job runtime exceeded ${maxRuntimeMs} ms`,
         });
         return { outcome: "max-runtime", runs, consecutiveRejections, ...(last ?? {}) };
       }

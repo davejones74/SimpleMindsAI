@@ -106,8 +106,16 @@ test("admin API: jobs, eligibility, brain versions, teacher readiness, guarded s
 
     // A one-shot training start with no eligible material becomes a durable,
     // failed job (never a second run).
-    const started = await jpost(`${h.base}/api/admin/training/start`, { mode: "one-shot", minEligible: 1 });
+    const started = await jpost(`${h.base}/api/admin/training/start`, {
+      mode: "one-shot",
+      minEligible: 1,
+      evaluationOnly: true,
+      evaluationOnlyScope: "promotion",
+      maxRuntimeMs: 86_400_000,
+    });
     assert.equal(started.status, 200);
+    assert.equal(started.body.job.params.evaluationOnlyScope, "promotion");
+    assert.equal(started.body.job.params.maxRuntimeMs, 86_400_000);
     const jobId = started.body.job.jobId;
 
     let job = null;
