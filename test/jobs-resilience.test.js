@@ -299,6 +299,51 @@ test("per-job max runtime bounds a continuous session independently of the globa
   }
 });
 
+test("per-job max runtime is enforced while waiting after a rejection streak", async () => {
+  const prevMax = config.jobs.maxRuntimeMs;
+  const prevPoll = config.jobs.pollIntervalMs;
+  const prevRejections = config.jobs.training.maxConsecutiveRejections;
+  const prevMinFresh = config.trainMinFreshTokens;
+  config.jobs.maxRuntimeMs = 0;
+  config.jobs.pollIntervalMs = 5;
+  config.jobs.training.maxConsecutiveRejections = 1;
+  config.trainMinFreshTokens = 0;
+  try {
+    const store = reusableStore(await seededStore(3), 3);
+    const registry = await RegistryStore.open(tmp());
+    const started = Date.now();
+    const factory = rejectingTrainerFactory();
+    const sup = new JobSupervisor({
+      store,
+      registry,
+      dir: tmp(),
+      clock: () => Date.now() - started,
+      trainerFactory: factory,
+      trainingDeps: {
+        paths: { snapshots: tmp(), models: tmp(), plans: tmp(), evaluation: tmp() },
+        evalSeed: async () => EVAL_SEED,
+        evaluateLoss: rejectingEval,
+        setActive: async () => ({}),
+      },
+    });
+    await sup.init({ reconcile: false });
+
+    const job = await sup.startTraining({ mode: "continuous", minEligible: 1, maxRuntimeMs: 100 });
+    const done = await waitTerminal(sup, job.jobId, 5000);
+    assert.equal(done.result?.outcome, "max-runtime", JSON.stringify(done));
+    assert.equal(done.result.runs, 1, "the rejection must not be followed by a second run after the boundary");
+
+    await sup.close();
+    await registry.close();
+    await store.close();
+  } finally {
+    config.jobs.maxRuntimeMs = prevMax;
+    config.jobs.pollIntervalMs = prevPoll;
+    config.jobs.training.maxConsecutiveRejections = prevRejections;
+    config.trainMinFreshTokens = prevMinFresh;
+  }
+});
+
 test("continuous training waits for an evaluation-only candidate approval instead of failing", async () => {
   const prevPoll = config.jobs.pollIntervalMs;
   config.jobs.pollIntervalMs = 5;

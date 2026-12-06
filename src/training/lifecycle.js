@@ -2671,7 +2671,7 @@ export async function executeFullRun({
       workingVersion: pendingCandidate ? null : workingAccepted ? trainingResult.version ?? null : null,
       workingAdvanced: pendingCandidate ? false : workingAccepted,
       workingGuard: workingDecision ?? null,
-      evaluationOnly: Boolean(pendingCandidate),
+      evaluationOnly: Boolean(evaluationOnly),
       pendingDecision: pendingCandidate?.kind ?? null,
       pendingDecisionHash,
       pendingDecisionAt: pendingCandidate?.createdAt ?? null,
@@ -2864,6 +2864,44 @@ export async function executeFullRun({
               pendingCandidate: preserved.pendingCandidate,
               pendingDecisionHash: preserved.pendingDecisionHash,
             };
+          }
+          if (savedManifest?.workingAdvanced === true && savedManifest.decision !== "promoted") {
+            if (savedManifest.consumed !== true) {
+              await completeWorkingAdvancement({
+                runId,
+                savedManifest,
+                manifestPath,
+                trainer: t,
+                options,
+                commitConsumption,
+                logger,
+              });
+            }
+            const after = await readManifest(manifestPath);
+            if (after?.consumed === true) {
+              await registry.completeRun(runId, {
+                status: savedManifest.decision ?? "inconclusive",
+                promotionStatus: savedManifest.decision ?? "inconclusive",
+                note: "working advancement completed during evaluation-only crash recovery (stable pointer unchanged)",
+                resultModelId: savedManifest.resultModelId ?? null,
+                activatedVersion: null,
+                workingAdvanced: true,
+                workingVersion: savedManifest.workingVersion ?? savedManifest.resultVersion ?? null,
+                evaluationOnly: true,
+              });
+              logger?.warn?.(`[lifecycle] recovered evaluation-only working advancement for ${runId}: ${err.message}`);
+              return {
+                decision,
+                baseline: baselineResult,
+                candidate: candidateResult,
+                snapshot,
+                run: registry.getRun(runId),
+                pendingCandidate: null,
+                pendingDecisionHash: null,
+              };
+            }
+            logger?.error && logger.error(`[lifecycle] evaluation-only working recovery of ${runId} did not commit consumption; left for inspection`);
+            throw err;
           }
           if (producedStage(trainingResult, stagingSupported) && trainingResult?.version) {
             await discardRejected(t, trainingResult.version, runId, options, logger);
@@ -3787,6 +3825,36 @@ export async function recoverPendingPromotions({ registry, store, trainer = null
         continue;
       }
       if (!m.pendingCandidate) {
+        if (m.workingAdvanced === true && m.decision !== "promoted") {
+          if (m.consumed !== true) {
+            await completeWorkingAdvancement({
+              runId: m.runId,
+              savedManifest: m,
+              manifestPath,
+              trainer,
+              options,
+              commitConsumption,
+              logger,
+            });
+          }
+          const after = await readManifest(manifestPath);
+          if (after?.consumed === true) {
+            await registry.completeRun(m.runId, {
+              status: m.decision ?? "inconclusive",
+              promotionStatus: m.decision ?? "inconclusive",
+              note: "working advancement recovered after evaluation-only restart (stable pointer unchanged)",
+              resultModelId: m.resultModelId ?? null,
+              activatedVersion: null,
+              workingAdvanced: true,
+              workingVersion: m.workingVersion ?? m.resultVersion ?? null,
+              evaluationOnly: true,
+            });
+            recovered.push({ runId: m.runId, decision: m.decision, workingAdvanced: true, evaluationOnly: true });
+          } else {
+            logger?.error && logger.error(`[lifecycle] evaluation-only working recovery of ${m.runId} did not commit consumption; left for inspection`);
+          }
+          continue;
+        }
         if (run && (m.decision === "rejected" || m.decision === "inconclusive") && run.status === m.decision) {
           const settled = await updateManifest(manifestPath, m, {
             settled: true,

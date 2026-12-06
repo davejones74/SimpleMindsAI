@@ -1193,9 +1193,18 @@ export class JobSupervisor {
         // reviewed material before allowing another training attempt.
         for (;;) {
           if (this.#shouldStop(jobId)) break;
+          if (runtimeExceeded()) {
+            await this.#safeEvent(jobId, {
+              status: JOB_STATUS.RUNNING,
+              phase: "max-runtime",
+              note: `stopping: job runtime exceeded ${maxRuntimeMs} ms`,
+            });
+            return { outcome: "max-runtime", runs, consecutiveRejections, ...(last ?? {}) };
+          }
           const current = this.store?.getStats?.() ?? {};
           if (Number(current.pendingReview ?? 0) > 0 || Number(current.trainable ?? 0) > baselineTrainable) break;
-          await this.#gate(jobId, config.jobs.pollIntervalMs);
+          const remaining = maxRuntimeMs > 0 ? startedAt + maxRuntimeMs - this.clock() : config.jobs.pollIntervalMs;
+          await this.#gate(jobId, Math.max(0, Math.min(config.jobs.pollIntervalMs, remaining)));
         }
         if (this.#shouldStop(jobId)) break;
       }
@@ -1646,7 +1655,8 @@ export class JobSupervisor {
       .sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1));
     const run = runs[0];
     if (!run) return null;
-    if (run.status === "promoted" || run.status === "rejected" || run.status === "failed") return run;
+    const terminal = new Set(["promoted", "rejected", "inconclusive", "interrupted", "failed", "pending-decision"]);
+    if (terminal.has(run.status)) return run;
     await this.registry.runEvent(run.runId, {
       status: "failed",
       note: "interrupted: process restarted before completion; continuous job resumed",

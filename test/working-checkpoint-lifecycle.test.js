@@ -966,6 +966,103 @@ test("promotion-scoped evaluation-only lets the working guard advance without a 
   });
 });
 
+test("promotion-scoped working advancement recovers a failure before consumption commit", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1051", 10.0);
+    fake.setLoss("v1052", 10.01);
+    let consumptionAttempts = 0;
+    const markConsumed = async (ids, runId, meta = {}) => {
+      consumptionAttempts += 1;
+      if (consumptionAttempts === 1) throw new Error("injected consumption failure");
+      return store.markConsumed(ids, { runId, ...meta });
+    };
+    const out = await executeFullRun({
+      registry,
+      options: { ...options, evaluationOnly: true, evaluationOnlyScope: "promotion" },
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        markConsumed,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.notEqual(out.decision.decision, "promoted");
+    assert.equal(out.pendingCandidate, null);
+    assert.equal(consumptionAttempts, 2, "the idempotent consumption tail must be retried once");
+    assert.equal(fake.calls.working.includes("v1052"), true);
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`), "utf8"));
+    assert.equal(manifest.consumed, true);
+    assert.equal(manifest.workingAdvanced, true);
+    assert.equal(manifest.settled, true);
+    const run = registry.getRun(out.run.runId);
+    assert.equal(run.status, out.decision.decision);
+    assert.equal(run.workingAdvanced, true);
+    assert.equal(run.evaluationOnly, true);
+    await store.close();
+    await registry.close();
+  });
+});
+
+test("restart recovery completes a promotion-scoped working advancement before consumption", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1051", 10.0);
+    fake.setLoss("v1052", 10.01);
+    const evalSeed = async () => [
+      { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+      { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+    ];
+    const failingMarkConsumed = async () => { throw new Error("injected durable consumption outage"); };
+    await assert.rejects(
+      executeFullRun({
+        registry,
+        options: { ...options, evaluationOnly: true, evaluationOnlyScope: "promotion" },
+        deps: { store, trainer: fake.trainer, evaluateLoss: fake.evaluateLoss, setActive, markConsumed: failingMarkConsumed, evalSeed },
+      }),
+      /injected durable consumption outage/,
+    );
+    const [pendingManifest] = readdirSync(options.paths.snapshots).filter((f) => f.endsWith("-manifest.json"));
+    const before = JSON.parse(readFileSync(path.join(options.paths.snapshots, pendingManifest), "utf8"));
+    assert.equal(before.evaluationOnly, true);
+    assert.equal(before.workingAdvanced, true);
+    assert.equal(before.consumed, false);
+    assert.equal(fake.calls.working.includes("v1052"), true);
+
+    const recovered = await recoverPendingPromotions({
+      registry,
+      store,
+      trainer: fake.trainer,
+      setActive,
+      options: {
+        ...options,
+        markConsumed: async (ids, runId, meta = {}) => store.markConsumed(ids, { runId, ...meta }),
+      },
+      logger: { error() {}, log() {}, warn() {} },
+      ignoreLiveLock: true,
+    });
+    assert.deepEqual(recovered, [{ runId: before.runId, decision: before.decision, workingAdvanced: true, evaluationOnly: true }]);
+    const after = JSON.parse(readFileSync(path.join(options.paths.snapshots, pendingManifest), "utf8"));
+    assert.equal(after.consumed, true);
+    assert.equal(after.workingAdvanced, true);
+    assert.equal(after.settled, true);
+    const run = registry.getRun(before.runId);
+    assert.equal(run.status, before.decision);
+    assert.equal(run.workingAdvanced, true);
+    assert.ok(store.getStats().uniqueConsumed > 0);
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("evaluation-only rejection is non-pending and preserves non-consumption provenance", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
