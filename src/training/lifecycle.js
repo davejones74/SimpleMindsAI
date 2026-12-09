@@ -1302,12 +1302,12 @@ export async function executeFullRun({
     }
 
     const workingCarry = workingSupported && parentSelection === "working";
-    const optimizerCarryMode = carryOptimizerFromParent
+    let optimizerCarryMode = carryOptimizerFromParent
       ? "explicit-parent"
       : workingCarry
         ? "working-parent"
         : "none";
-    const optimizerParentVersion = optimizerCarryMode === "none"
+    let optimizerParentVersion = optimizerCarryMode === "none"
       ? null
       : (trainingBaseline?.version ?? null);
     let workingOptimizerSource = null;
@@ -1868,9 +1868,10 @@ export async function executeFullRun({
     if (optimizerCarryRecord) {
       const resetReason = trainingResult.carryStateResetReason ?? null;
       if (resetReason) {
-        // The parent is a pre-alignment checkpoint: its published weights and
-        // saved optimizer/RNG state refer to different steps. Nothing from that
-        // state is safe to carry; record the reset rather than claiming continuity.
+        // The parent is unsafe to carry: legacy-misaligned, missing or corrupt.
+        // Nothing from that state is used; expose the reset at every provenance layer.
+        optimizerCarryMode = "reset-no-parent-state";
+        optimizerParentVersion = null;
         optimizerCarryRecord = {
           ...optimizerCarryRecord,
           required: false,
@@ -1935,6 +1936,8 @@ export async function executeFullRun({
       };
       manifest = await updateManifest(manifestPath, manifest, {
         optimizerCarry: optimizerCarryRecord,
+        optimizerCarryMode,
+        optimizerParentVersion,
         optimizerStepSemantics,
       });
     }

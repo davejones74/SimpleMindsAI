@@ -313,6 +313,50 @@ test("second run trains from the working pointer, not the stable active model", 
   });
 });
 
+test("working carry reset for an unsafe parent is visible in run provenance", async () => {
+  await withConfig(baseConfig, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
+    fake.setLoss("v100", 10.0);
+    fake.setLoss("v1051", 10.0);
+    fake.setLoss("v1052", 10.01);
+    const inner = fake.trainer.train;
+    fake.trainer.train = async (args) => ({
+      ...(await inner(args)),
+      optimizerMode: "reset-no-parent-state",
+      carryOptimizerFrom: null,
+      carryRngState: false,
+      rngStatePresent: false,
+      rngStateRestored: false,
+      carryStateResetReason: "legacy checkpoint publishes selected step 7 but stores optimizer/RNG state at step 29",
+    });
+    const out = await executeFullRun({
+      registry,
+      options,
+      deps: {
+        store,
+        trainer: fake.trainer,
+        evaluateLoss: fake.evaluateLoss,
+        setActive,
+        evalSeed: async () => [
+          { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+          { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+        ],
+      },
+    });
+    assert.equal(out.run.optimizerCarryMode, "reset-no-parent-state");
+    assert.equal(out.run.optimizerParentVersion, null);
+    assert.equal(out.run.optimizerCarry.mode, "reset-no-parent-state");
+    assert.deepEqual(out.run.optimizerCarry.carriedFields, []);
+    assert.equal(out.run.optimizerCarry.carryStateResetReason.includes("legacy checkpoint"), true);
+    assert.equal(out.run.optimizerCarry.rngStateRequested, false);
+    const manifest = JSON.parse(readFileSync(path.join(options.paths.snapshots, `${out.run.runId}-manifest.json`), "utf8"));
+    assert.equal(manifest.optimizerCarryMode, "reset-no-parent-state");
+    assert.equal(manifest.optimizerCarry.carryStateResetReason, out.run.optimizerCarry.carryStateResetReason);
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("explicit stable parent carries optimizer state from that same parent, not the working pointer", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });

@@ -817,6 +817,16 @@ def test_legacy_checkpoint_state_mismatch_is_detected():
     }
     assert train_mod.legacy_checkpoint_state_mismatch(legacy_final) is None
     assert train_mod.legacy_checkpoint_state_mismatch({"selectBest": False, "stepsCompleted": 16}) is None
+    assert train_mod.legacy_checkpoint_state_mismatch({}) is None
+    malformed = {"selectBest": True, "selectedStep": "bad", "stepsCompleted": 16}
+    assert "malformed" in train_mod.legacy_checkpoint_state_mismatch(malformed)
+    inconsistent = {
+        "selectBest": True,
+        "selectedStep": 3,
+        "stepsCompleted": 4,
+        "checkpointStepsCompleted": 3,
+    }
+    assert "checkpointStepsCompleted 3 != stepsCompleted 4" in train_mod.legacy_checkpoint_state_mismatch(inconsistent)
 
 
 def test_best_checkpoint_saves_optimizer_and_rng_for_the_same_selected_step(small_model, tokenizer, tmp_path):

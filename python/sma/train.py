@@ -373,14 +373,22 @@ def legacy_checkpoint_state_mismatch(train_state: Dict[str, Any]) -> Optional[st
     selected = train_state.get("selectedStep")
     steps = train_state.get("stepsCompleted")
     checkpoint = train_state.get("checkpointStepsCompleted")
-    if checkpoint is not None:
-        return None if int(checkpoint) == int(steps) else (
-            f"checkpointStepsCompleted {checkpoint} != stepsCompleted {steps}"
+    try:
+        checkpoint_i = int(checkpoint) if checkpoint is not None else None
+        steps_i = int(steps) if steps is not None else None
+        selected_i = int(selected) if selected is not None else None
+    except (TypeError, ValueError):
+        return "malformed checkpoint step fields; treating optimizer/RNG state as unsafe"
+    if checkpoint_i is not None:
+        if steps_i is None:
+            return "checkpointStepsCompleted present without stepsCompleted"
+        return None if checkpoint_i == steps_i else (
+            f"checkpointStepsCompleted {checkpoint_i} != stepsCompleted {steps_i}"
         )
-    if selected is not None and steps is not None and int(selected) + 1 != int(steps):
+    if selected_i is not None and steps_i is not None and selected_i + 1 != steps_i:
         return (
-            f"legacy checkpoint publishes selected step {int(selected) + 1} "
-            f"but stores optimizer/RNG state at step {steps}"
+            f"legacy checkpoint publishes selected step {selected_i + 1} "
+            f"but stores optimizer/RNG state at step {steps_i}"
         )
     return None
 

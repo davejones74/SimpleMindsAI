@@ -874,14 +874,21 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                     raise ValueError(
                         f"required optimizer state for parent {parent} is corrupt or incompatible: {exc}"
                     ) from exc
+                legacy_reset_reason = f"optimizer state is corrupt or unusable: {exc}"
                 _log(f"optimizer state for working parent {parent} is unusable ({exc}); starting a fresh optimizer")
             else:
                 parent_state = None
+                parent_state_error = None
                 try:
                     parent_state = store.read_json(store.version_path(root, parent) / "train-state.json")
-                except Exception:
-                    parent_state = None
+                except Exception as exc:
+                    parent_state_error = str(exc)
                 legacy_reason = train_mod.legacy_checkpoint_state_mismatch(parent_state)
+                if parent_state_error is not None or not isinstance(parent_state, dict):
+                    legacy_reason = (
+                        f"parent train-state.json is missing or unreadable: "
+                        f"{parent_state_error or 'not a JSON object'}"
+                    )
                 if legacy_reason:
                     if require_parent_optimizer:
                         raise ValueError(
@@ -907,6 +914,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         elif require_parent_optimizer:
             raise ValueError(f"required optimizer state is missing for parent {parent}: {carry_path}")
         else:
+            legacy_reset_reason = "no optimizer state file for the working parent"
             _log(f"no optimizer state for working parent {parent}; starting a fresh optimizer")
         if legacy_reset_reason is not None:
             # Nothing from the legacy checkpoint is safe to carry. Report the
@@ -929,6 +937,11 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         if not resume_blob_path.is_file():
             raise FileNotFoundError(
                 f"no resume state for {args.resume_from} at {resume_blob_path}"
+            )
+        resume_legacy = train_mod.legacy_checkpoint_state_mismatch(resume_json)
+        if resume_legacy:
+            raise ValueError(
+                f"refusing to resume {args.resume_from}: {resume_legacy}"
             )
         blob = train_mod.load_train_state(resume_blob_path)
         resume_state = resume_json
