@@ -1104,7 +1104,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                     "mode": train_state.get("corpusSplit", {}).get("mode"),
                 },
                 "runtime": runtime,
-                "stepsCompleted": train_state["stepsCompleted"],
+                "stepsCompleted": train_state.get("computedStepsCompleted", train_state["stepsCompleted"]),
+                "checkpointStepsCompleted": train_state.get("checkpointStepsCompleted", train_state["stepsCompleted"]),
                 "tokensSeen": train_state["tokensSeen"],
                 "selectBest": bool(train_state.get("selectBest", False)),
                 "selectedStep": train_state.get("selectedStep"),
@@ -1118,7 +1119,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         manifest["parentVersion"] = parent
         manifest["derivedFrom"] = parent
         manifest["initialisationType"] = "TRAINED"
-        manifest["trainedSteps"] = train_state["stepsCompleted"]
+        manifest["trainedSteps"] = train_state.get("computedStepsCompleted", train_state["stepsCompleted"])
         manifest["tensorHashesAfterTraining"] = proof.tensor_hashes(model)
         store.write_json(tmp / "init-manifest.json", manifest)
 
@@ -1198,6 +1199,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "rngStateSourceVersion": parent if rng_state_requested else None,
         "rngStateSourceSha256": rng_state_source_sha,
         "localStepsCompleted": train_state.get("stepsCompleted"),
+        "computedStepsCompleted": train_state.get("computedStepsCompleted", train_state.get("stepsCompleted")),
+        "checkpointStepsCompleted": train_state.get("checkpointStepsCompleted", train_state.get("stepsCompleted")),
         **post_optimizer_summary,
         "adamwStepCounterBefore": parent_optimizer_summary["adamwStepCounter"] if parent_optimizer_summary else None,
         "adamwStepCounterValuesBefore": parent_optimizer_summary["adamwStepCounterValues"] if parent_optimizer_summary else [],
@@ -1224,7 +1227,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "selectBest": bool(train_state.get("selectBest", False)),
         "selectedStep": result.selectedStep,
         "selectedValidationLoss": result.selectedValidationLoss,
-        "stepsCompleted": train_state["stepsCompleted"],
+        "stepsCompleted": train_state.get("computedStepsCompleted", train_state["stepsCompleted"]),
+        "checkpointStepsCompleted": train_state.get("checkpointStepsCompleted", train_state["stepsCompleted"]),
         "tokensSeen": result.tokensSeen,
         "datasetHash": train_state["packing"]["datasetHash"],
         "documentBoundary": train_state["packing"].get("documentBoundary"),
@@ -1242,7 +1246,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "articleCount": len(train_state["packing"].get("articles", [])),
         "durationMs": int((time.perf_counter() - t0) * 1000),
         "checks": {
-            "check5_ran": {"ok": True, "steps": train_state["stepsCompleted"]},
+            "check5_ran": {"ok": True, "steps": train_state.get("computedStepsCompleted", train_state["stepsCompleted"])},
             "check7_parametersChanged": {
                 "ok": param_diff["unchangedCount"] == 0 and not param_diff["onlyBefore"]
                 and not param_diff["onlyAfter"]

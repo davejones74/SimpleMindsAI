@@ -1878,6 +1878,8 @@ export async function executeFullRun({
         ...optimizerCarryRecord,
         ...actualRng,
         localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
+        checkpointStepsCompleted: trainingResult.checkpointStepsCompleted ?? trainingResult.localStepsCompleted ?? null,
+        computedStepsCompleted: trainingResult.stepsCompleted ?? null,
         adamwStepCounterBefore: trainingResult.adamwStepCounterBefore ?? optimizerCarryRecord.adamwStepCounterBefore ?? null,
         adamwStepCounterAfter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
         adamwStepCounter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
@@ -1888,6 +1890,8 @@ export async function executeFullRun({
       };
       optimizerStepSemantics = {
         localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
+        checkpointStepsCompleted: optimizerCarryRecord.checkpointStepsCompleted,
+        computedStepsCompleted: optimizerCarryRecord.computedStepsCompleted,
         adamwStepCounterBefore: optimizerCarryRecord.adamwStepCounterBefore,
         adamwStepCounterAfter: optimizerCarryRecord.adamwStepCounterAfter,
         adamwStepCounter: optimizerCarryRecord.adamwStepCounter,
@@ -1895,7 +1899,7 @@ export async function executeFullRun({
         adamwStepCounterValues: optimizerCarryRecord.adamwStepCounterValues,
         optimizerStateSha256Before: optimizerCarryRecord.optimizerStateSha256Before,
         optimizerStateSha256After: optimizerCarryRecord.optimizerStateSha256After,
-        semantics: "localStepsCompleted is this run's step count; adamwStepCounter is the carried AdamW epoch",
+        semantics: "localStepsCompleted is the step of the published/checkpointed weights; computedStepsCompleted is the full compute run; adamwStepCounter is the carried AdamW epoch at that checkpoint",
       };
       manifest = await updateManifest(manifestPath, manifest, {
         optimizerCarry: optimizerCarryRecord,

@@ -793,6 +793,41 @@ def test_best_checkpoint_selects_the_minimum_validation_step(small_model, tokeni
     assert state["selectedStep"] == result.selectedStep
 
 
+def test_best_checkpoint_saves_optimizer_and_rng_for_the_same_selected_step(small_model, tokenizer, tmp_path):
+    """A selected checkpoint must carry the optimizer/RNG/order state of the
+    selected weights, not the discarded final tail."""
+    model, _config, _sizes = small_model
+    result, state, opt = train_mod.train(
+        model=model.float(),
+        tokenizer=tokenizer,
+        documents=data_mod.load_documents([FIXTURE_CORPUS]),
+        cfg=_cfg(steps=12, evalEvery=1),
+        parent_version="v001",
+        new_version="v002",
+        tokenizer_path=FIXTURE_CORPUS,
+        device="cpu",
+        select_best=True,
+    )
+    assert result.selectedStep is not None
+    assert state["computedStepsCompleted"] == result.steps
+    assert state["checkpointStepsCompleted"] == state["stepsCompleted"]
+    assert result.selectedStep < result.steps - 1, "fixture must exercise a discarded tail"
+    if result.selectedStep < result.steps - 1:
+        assert state["stepsCompleted"] == result.selectedStep + 1
+        assert state["computedStepsCompleted"] > state["stepsCompleted"]
+        summary = train_mod.optimizer_step_summary(opt.state_dict())
+        assert summary["adamwStepCounterConsistent"] is True
+        assert summary["adamwStepCounter"] == state["stepsCompleted"]
+        path = tmp_path / "aligned.train-state.pt"
+        train_mod.save_train_state(path, state, opt)
+        blob = train_mod.load_train_state(path)
+        assert blob["stepsCompleted"] == state["stepsCompleted"]
+        saved = train_mod.optimizer_step_summary(blob["optimizer"])
+        assert saved["adamwStepCounter"] == state["stepsCompleted"]
+    else:
+        assert state["stepsCompleted"] == result.steps
+
+
 def test_best_checkpoint_disabled_publishes_the_final_step(small_model, tokenizer):
     model, _config, _sizes = small_model
     result, state, _opt = train_mod.train(

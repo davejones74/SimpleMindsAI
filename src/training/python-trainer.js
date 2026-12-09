@@ -479,6 +479,7 @@ export function pythonTrainer({
         validationPolicy: out.validationPolicy ?? validationPolicy,
         splitHash: out.splitHash ?? null,
         stepsCompleted: out.stepsCompleted ?? null,
+        checkpointStepsCompleted: out.checkpointStepsCompleted ?? out.stepsCompleted ?? null,
         minSteps: runMinSteps,
         documentBoundary: out.documentBoundary ?? null,
         eosTokenId: out.eosTokenId ?? null,

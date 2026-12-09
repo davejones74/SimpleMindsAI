@@ -363,6 +363,26 @@ def optimizer_state_digest(optimizer_state: Dict[str, Any]) -> str:
     return digest.hexdigest()
 
 
+def _snapshot_optimizer_state(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
+    """Clone the live AdamW state to CPU for a checkpoint-aligned snapshot."""
+    def clone(value):
+        if torch.is_tensor(value):
+            return value.detach().to("cpu").clone()
+        if isinstance(value, dict):
+            return {k: clone(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clone(v) for v in value]
+        if isinstance(value, tuple):
+            return tuple(clone(v) for v in value)
+        return value
+
+    snapshot = optimizer.state_dict()
+    return {
+        "state": clone(snapshot.get("state") or {}),
+        "param_groups": clone(snapshot.get("param_groups") or []),
+    }
+
+
 def learning_rate_at(step: int, cfg: TrainConfig) -> float:
     """Linear warm-up then cosine decay to minLearningRateRatio of peak."""
     if cfg.warmupSteps > 0 and step < cfg.warmupSteps:
@@ -829,6 +849,12 @@ def train(
     best_validation_loss = None
     best_step = None
     best_state = None
+    best_optimizer_state = None
+    best_rng_state = None
+    best_order = None
+    best_cursor = None
+    best_tokens_seen = None
+    best_checkpoint_steps = None
 
     # Seed the validation curve with the opening point. On a resume the carried
     # history already ends on the boundary this segment opens from (its final
@@ -1034,6 +1060,16 @@ def train(
                         name: tensor.detach().to("cpu").clone()
                         for name, tensor in model.state_dict().items()
                     }
+                    # The checkpoint is a PAIR: weights and the optimizer/RNG/order
+                    # state that produced those exact weights. Capturing only the
+                    # weights would pair a selected early step with final-step
+                    # AdamW moments and final-step RNG on the next carry.
+                    best_optimizer_state = _snapshot_optimizer_state(optimizer)
+                    best_rng_state = _jsonable_rng(capture_rng_state())
+                    best_order = [int(i) for i in order.tolist()]
+                    best_cursor = cursor
+                    best_tokens_seen = tokens_seen
+                    best_checkpoint_steps = start_step + steps_this_run
                 emit_telemetry(
                     "evaluation",
                     step=step + 1,
@@ -1076,10 +1112,12 @@ def train(
         selected_validation_loss = best_validation_loss
         if best_state is not None:
             model.load_state_dict(best_state)
+            if best_optimizer_state is not None:
+                optimizer.load_state_dict(best_optimizer_state)
             log(
                 f"best-checkpoint selection: publishing step {best_step} "
                 f"(validation {best_validation_loss:.4f}) over the final step "
-                f"({final_validation_loss:.4f})"
+                f"({final_validation_loss:.4f}); optimizer/RNG/order state restored to the same step"
             )
         else:
             log(
@@ -1092,6 +1130,8 @@ def train(
         selected_step = best_step
         selected_validation_loss = best_validation_loss
         model.load_state_dict(best_state)
+        if best_optimizer_state is not None:
+            optimizer.load_state_dict(best_optimizer_state)
 
     result = TrainResult(
         version=new_version,
@@ -1115,6 +1155,13 @@ def train(
         selectedValidationLoss=selected_validation_loss,
     )
 
+    restored_best = bool(selected_step is not None and best_state is not None and best_checkpoint_steps is not None)
+    checkpoint_steps = best_checkpoint_steps if restored_best else completed
+    checkpoint_tokens_seen = best_tokens_seen if restored_best else tokens_seen
+    checkpoint_order = best_order if restored_best else [int(i) for i in order.tolist()]
+    checkpoint_cursor = best_cursor if restored_best else cursor
+    checkpoint_rng_state = best_rng_state if restored_best else _jsonable_rng(capture_rng_state())
+
     train_state = {
         "schema": SCHEMA,
         "version": new_version,
@@ -1123,8 +1170,12 @@ def train(
         "config": cfg.to_json(),
         "packing": pack_record.to_json(),
         "corpusSplit": split,
-        "stepsCompleted": completed,
-        "tokensSeen": tokens_seen,
+        # This is the state a continuation can actually resume: for a selected
+        # best checkpoint it is the selected step, not the discarded tail.
+        "stepsCompleted": checkpoint_steps,
+        "computedStepsCompleted": completed,
+        "checkpointStepsCompleted": checkpoint_steps,
+        "tokensSeen": checkpoint_tokens_seen,
         # Whether the published weights are the best-checkpoint (and which step)
         # or the final step. Recorded so a reader can tell a selected checkpoint
         # from a final-step publish after the fact.
@@ -1134,8 +1185,8 @@ def train(
         # The sample order and its cursor are part of the resume state. Without
         # them a resumed run silently restarts the shuffle, so "resumed" and
         # "retrained from the same corpus" become indistinguishable in the record.
-        "order": [int(i) for i in order.tolist()],
-        "cursor": cursor,
+        "order": checkpoint_order,
+        "cursor": checkpoint_cursor,
         "wallSeconds": result.wallSeconds,
         "stoppedEarly": stopped_early,
         "stopReason": stop_reason,
@@ -1144,7 +1195,7 @@ def train(
         "initialValidationLoss": initial_validation_loss,
         "finalValidationLoss": final_validation_loss,
         "environment": environment(),
-        "rngState": _jsonable_rng(capture_rng_state()),
+        "rngState": checkpoint_rng_state,
         "history": history,
         "validationHistory": validation_history,
     }
