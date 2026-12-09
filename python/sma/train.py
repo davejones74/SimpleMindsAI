@@ -363,6 +363,28 @@ def optimizer_state_digest(optimizer_state: Dict[str, Any]) -> str:
     return digest.hexdigest()
 
 
+def legacy_checkpoint_state_mismatch(train_state: Dict[str, Any]) -> Optional[str]:
+    """Return a reason when a pre-alignment checkpoint pairs weights and state at
+    different steps. New aligned states carry checkpointStepsCompleted."""
+    if not isinstance(train_state, dict):
+        return None
+    if train_state.get("selectBest") is not True:
+        return None
+    selected = train_state.get("selectedStep")
+    steps = train_state.get("stepsCompleted")
+    checkpoint = train_state.get("checkpointStepsCompleted")
+    if checkpoint is not None:
+        return None if int(checkpoint) == int(steps) else (
+            f"checkpointStepsCompleted {checkpoint} != stepsCompleted {steps}"
+        )
+    if selected is not None and steps is not None and int(selected) + 1 != int(steps):
+        return (
+            f"legacy checkpoint publishes selected step {int(selected) + 1} "
+            f"but stores optimizer/RNG state at step {steps}"
+        )
+    return None
+
+
 def _snapshot_optimizer_state(optimizer: torch.optim.Optimizer) -> Dict[str, Any]:
     """Clone the live AdamW state to CPU for a checkpoint-aligned snapshot."""
     def clone(value):

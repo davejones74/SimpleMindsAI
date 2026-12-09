@@ -429,6 +429,7 @@ export function pythonTrainer({
         published: out.published !== false,
         carryOptimizerFrom: out.carryOptimizerFrom ?? null,
         optimizerMode: out.optimizerMode ?? null,
+        carryStateResetReason: out.carryStateResetReason ?? null,
         carryRngState: out.carryRngState ?? false,
         rngStatePresent: out.rngStatePresent ?? false,
         rngStateRestored: out.rngStateRestored ?? false,

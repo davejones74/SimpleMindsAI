@@ -1866,28 +1866,57 @@ export async function executeFullRun({
     });
 
     if (optimizerCarryRecord) {
-      const actualRng = {
-        rngStateRequested: trainingResult.carryRngState ?? true,
-        rngStatePresent: trainingResult.rngStatePresent === true,
-        rngStateRestored: trainingResult.rngStateRestored === true,
-        rngStateUnconfirmed: trainingResult.rngStateUnconfirmed === true,
-        rngStateSourceVersion: trainingResult.rngStateSourceVersion ?? trainingBaseline?.version ?? null,
-        rngStateSourceSha256: trainingResult.rngStateSourceSha256 ?? optimizerCarryRecord.rngStateSourceSha256 ?? null,
-      };
-      optimizerCarryRecord = {
-        ...optimizerCarryRecord,
-        ...actualRng,
-        localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
-        checkpointStepsCompleted: trainingResult.checkpointStepsCompleted ?? trainingResult.localStepsCompleted ?? null,
-        computedStepsCompleted: trainingResult.stepsCompleted ?? null,
-        adamwStepCounterBefore: trainingResult.adamwStepCounterBefore ?? optimizerCarryRecord.adamwStepCounterBefore ?? null,
-        adamwStepCounterAfter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
-        adamwStepCounter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
-        adamwStepCounterConsistent: trainingResult.adamwStepCounterConsistent ?? null,
-        adamwStepCounterValues: trainingResult.adamwStepCounterValuesAfter ?? trainingResult.adamwStepCounterValues ?? null,
-        optimizerStateSha256Before: trainingResult.optimizerStateSha256Before ?? optimizerCarryRecord.optimizerStateSha256Before ?? null,
-        optimizerStateSha256After: trainingResult.optimizerStateSha256After ?? null,
-      };
+      const resetReason = trainingResult.carryStateResetReason ?? null;
+      if (resetReason) {
+        // The parent is a pre-alignment checkpoint: its published weights and
+        // saved optimizer/RNG state refer to different steps. Nothing from that
+        // state is safe to carry; record the reset rather than claiming continuity.
+        optimizerCarryRecord = {
+          ...optimizerCarryRecord,
+          required: false,
+          mode: "reset-no-parent-state",
+          carryStateResetReason: resetReason,
+          carriedFields: [],
+          notCarriedFields: ["optimizer", "rngState"],
+          rngStateRequested: false,
+          rngStatePresent: false,
+          rngStateRestored: false,
+          rngStateUnconfirmed: false,
+          localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
+          checkpointStepsCompleted: trainingResult.checkpointStepsCompleted ?? trainingResult.localStepsCompleted ?? null,
+          computedStepsCompleted: trainingResult.stepsCompleted ?? null,
+          adamwStepCounterBefore: null,
+          adamwStepCounterAfter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
+          adamwStepCounter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
+          adamwStepCounterConsistent: trainingResult.adamwStepCounterConsistent ?? null,
+          adamwStepCounterValues: trainingResult.adamwStepCounterValuesAfter ?? trainingResult.adamwStepCounterValues ?? null,
+          optimizerStateSha256Before: null,
+          optimizerStateSha256After: trainingResult.optimizerStateSha256After ?? null,
+        };
+      } else {
+        const actualRng = {
+          rngStateRequested: trainingResult.carryRngState ?? true,
+          rngStatePresent: trainingResult.rngStatePresent === true,
+          rngStateRestored: trainingResult.rngStateRestored === true,
+          rngStateUnconfirmed: trainingResult.rngStateUnconfirmed === true,
+          rngStateSourceVersion: trainingResult.rngStateSourceVersion ?? trainingBaseline?.version ?? null,
+          rngStateSourceSha256: trainingResult.rngStateSourceSha256 ?? optimizerCarryRecord.rngStateSourceSha256 ?? null,
+        };
+        optimizerCarryRecord = {
+          ...optimizerCarryRecord,
+          ...actualRng,
+          localStepsCompleted: trainingResult.localStepsCompleted ?? trainingResult.stepsCompleted ?? null,
+          checkpointStepsCompleted: trainingResult.checkpointStepsCompleted ?? trainingResult.localStepsCompleted ?? null,
+          computedStepsCompleted: trainingResult.stepsCompleted ?? null,
+          adamwStepCounterBefore: trainingResult.adamwStepCounterBefore ?? optimizerCarryRecord.adamwStepCounterBefore ?? null,
+          adamwStepCounterAfter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
+          adamwStepCounter: trainingResult.adamwStepCounterAfter ?? trainingResult.adamwStepCounter ?? null,
+          adamwStepCounterConsistent: trainingResult.adamwStepCounterConsistent ?? null,
+          adamwStepCounterValues: trainingResult.adamwStepCounterValuesAfter ?? trainingResult.adamwStepCounterValues ?? null,
+          optimizerStateSha256Before: trainingResult.optimizerStateSha256Before ?? optimizerCarryRecord.optimizerStateSha256Before ?? null,
+          optimizerStateSha256After: trainingResult.optimizerStateSha256After ?? null,
+        };
+      }
       optimizerStepSemantics = {
         localStepsCompleted: optimizerCarryRecord.localStepsCompleted,
         checkpointStepsCompleted: optimizerCarryRecord.checkpointStepsCompleted,
@@ -1899,7 +1928,10 @@ export async function executeFullRun({
         adamwStepCounterValues: optimizerCarryRecord.adamwStepCounterValues,
         optimizerStateSha256Before: optimizerCarryRecord.optimizerStateSha256Before,
         optimizerStateSha256After: optimizerCarryRecord.optimizerStateSha256After,
-        semantics: "localStepsCompleted is the step of the published/checkpointed weights; computedStepsCompleted is the full compute run; adamwStepCounter is the carried AdamW epoch at that checkpoint",
+        resetReason: optimizerCarryRecord.carryStateResetReason ?? null,
+        semantics: optimizerCarryRecord.carryStateResetReason
+          ? "optimizer/RNG state was reset because the parent checkpoint predates step-aligned state capture"
+          : "localStepsCompleted is the step of the published/checkpointed weights; computedStepsCompleted is the full compute run; adamwStepCounter is the carried AdamW epoch at that checkpoint",
       };
       manifest = await updateManifest(manifestPath, manifest, {
         optimizerCarry: optimizerCarryRecord,

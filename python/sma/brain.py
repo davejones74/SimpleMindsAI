@@ -857,6 +857,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
     rng_state_present = False
     rng_state_restored = False
     rng_state_source_sha = None
+    legacy_reset_reason = None
     if getattr(args, "carry_optimizer", False):
         if args.resume_from:
             raise ValueError("--carry-optimizer and --resume-from are mutually exclusive")
@@ -875,21 +876,42 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                     ) from exc
                 _log(f"optimizer state for working parent {parent} is unusable ({exc}); starting a fresh optimizer")
             else:
-                carry_optimizer_state = optimizer_blob
-                carry_optimizer_from = parent
-                if getattr(args, "carry_rng_state", False):
-                    rng = blob.get("rngState")
-                    if isinstance(rng, dict) and {"python", "numpy", "torch"} <= set(rng):
-                        carry_rng_state = rng
-                        rng_state_present = True
-                        rng_state_source_sha = hashlib.sha256(
-                            json.dumps(rng, sort_keys=True).encode("utf-8")
-                        ).hexdigest()
-                _log(f"carrying optimizer moments from parent {parent}")
+                parent_state = None
+                try:
+                    parent_state = store.read_json(store.version_path(root, parent) / "train-state.json")
+                except Exception:
+                    parent_state = None
+                legacy_reason = train_mod.legacy_checkpoint_state_mismatch(parent_state)
+                if legacy_reason:
+                    if require_parent_optimizer:
+                        raise ValueError(
+                            f"required optimizer state for parent {parent} is legacy-misaligned: {legacy_reason}"
+                        )
+                    legacy_reset_reason = legacy_reason
+                    _log(
+                        f"working parent {parent} has legacy checkpoint/optimizer misalignment "
+                        f"({legacy_reason}); starting a fresh optimizer and RNG state"
+                    )
+                else:
+                    carry_optimizer_state = optimizer_blob
+                    carry_optimizer_from = parent
+                    if getattr(args, "carry_rng_state", False):
+                        rng = blob.get("rngState")
+                        if isinstance(rng, dict) and {"python", "numpy", "torch"} <= set(rng):
+                            carry_rng_state = rng
+                            rng_state_present = True
+                            rng_state_source_sha = hashlib.sha256(
+                                json.dumps(rng, sort_keys=True).encode("utf-8")
+                            ).hexdigest()
+                    _log(f"carrying optimizer moments from parent {parent}")
         elif require_parent_optimizer:
             raise ValueError(f"required optimizer state is missing for parent {parent}: {carry_path}")
         else:
             _log(f"no optimizer state for working parent {parent}; starting a fresh optimizer")
+        if legacy_reset_reason is not None:
+            # Nothing from the legacy checkpoint is safe to carry. Report the
+            # request as reset rather than claiming a successful RNG carry.
+            rng_state_requested = False
         if rng_state_requested and carry_rng_state is None:
             raise train_mod.RNGStateError(
                 f"RNG carry was requested but parent {parent} has no valid RNG state"
@@ -1040,6 +1062,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         train_state["carryOptimizerState"] = "parent-optimizer-moments"
     if carry_rng_state is not None:
         train_state["carryRngState"] = "parent-rng-state"
+    if legacy_reset_reason is not None:
+        train_state["carryStateResetReason"] = legacy_reset_reason
 
     min_steps = int(getattr(args, "min_steps", 0) or 0)
     if min_steps > 0 and result.steps < min_steps:
@@ -1145,7 +1169,8 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             root / version,
             {
                 "parentVersion": parent,
-                "stepsCompleted": train_state["stepsCompleted"],
+                "stepsCompleted": train_state.get("computedStepsCompleted", train_state["stepsCompleted"]),
+                "checkpointStepsCompleted": train_state.get("checkpointStepsCompleted", train_state["stepsCompleted"]),
                 "finalTrainLoss": result.finalTrainLoss,
             },
         )
@@ -1192,6 +1217,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
         "staged": stage_only,
         "carryOptimizerFrom": train_state.get("carryOptimizerFrom"),
         "optimizerMode": train_state.get("optimizerMode"),
+        "carryStateResetReason": train_state.get("carryStateResetReason"),
         "carryRngState": rng_state_requested,
         "rngStatePresent": rng_state_present,
         "rngStateRestored": rng_state_restored,

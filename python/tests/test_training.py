@@ -793,6 +793,32 @@ def test_best_checkpoint_selects_the_minimum_validation_step(small_model, tokeni
     assert state["selectedStep"] == result.selectedStep
 
 
+def test_legacy_checkpoint_state_mismatch_is_detected():
+    legacy = {
+        "selectBest": True,
+        "selectedStep": 3,
+        "stepsCompleted": 16,
+    }
+    reason = train_mod.legacy_checkpoint_state_mismatch(legacy)
+    assert reason is not None
+    assert "selected step 4" in reason and "step 16" in reason
+
+    aligned_new = {
+        "selectBest": True,
+        "selectedStep": 3,
+        "stepsCompleted": 4,
+        "checkpointStepsCompleted": 4,
+    }
+    assert train_mod.legacy_checkpoint_state_mismatch(aligned_new) is None
+    legacy_final = {
+        "selectBest": True,
+        "selectedStep": 15,
+        "stepsCompleted": 16,
+    }
+    assert train_mod.legacy_checkpoint_state_mismatch(legacy_final) is None
+    assert train_mod.legacy_checkpoint_state_mismatch({"selectBest": False, "stepsCompleted": 16}) is None
+
+
 def test_best_checkpoint_saves_optimizer_and_rng_for_the_same_selected_step(small_model, tokenizer, tmp_path):
     """A selected checkpoint must carry the optimizer/RNG/order state of the
     selected weights, not the discarded final tail."""
