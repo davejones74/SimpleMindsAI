@@ -118,7 +118,7 @@ function metricsFor(manifest, trainState) {
     trainState?.finalValidationLoss ?? trainState?.finalTrainLoss ??
     trainState?.loss ?? trainState?.metrics?.loss ?? manifest?.metrics?.loss ?? null;
   const steps =
-    trainState?.stepsCompleted ?? trainState?.steps ?? manifest?.metrics?.stepsCompleted ?? null;
+    trainState?.computedStepsCompleted ?? trainState?.stepsCompleted ?? trainState?.steps ?? manifest?.metrics?.stepsCompleted ?? null;
   const tokens =
     trainState?.tokensSeen ?? trainState?.tokensProcessed ?? manifest?.metrics?.tokens ?? null;
   const parameters = manifest?.sizes?.parametersUniqueByStorage ?? manifest?.parameterCount ?? null;
@@ -136,7 +136,8 @@ function trainStateSummary(trainState) {
   return {
     parentVersion: trainState.parentVersion ?? null,
     resumedFromStep: Number.isInteger(trainState.resumedFromStep) ? trainState.resumedFromStep : null,
-    stepsCompleted: Number.isInteger(trainState.stepsCompleted) ? trainState.stepsCompleted : null,
+    stepsCompleted: Number.isInteger(trainState.computedStepsCompleted) ? trainState.computedStepsCompleted : Number.isInteger(trainState.stepsCompleted) ? trainState.stepsCompleted : null,
+    checkpointStepsCompleted: Number.isInteger(trainState.checkpointStepsCompleted) ? trainState.checkpointStepsCompleted : null,
     tokensSeen: Number.isFinite(trainState.tokensSeen) ? trainState.tokensSeen : null,
     datasetHash: trainState?.packing?.datasetHash ?? null,
     initialTrainLoss: Number.isFinite(trainState.initialTrainLoss) ? trainState.initialTrainLoss : null,

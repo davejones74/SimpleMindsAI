@@ -7,7 +7,7 @@ import path from "node:path";
 import { config } from "../src/config.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
 import { ArticleStore } from "../src/storage/article-store.js";
-import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible } from "../src/dataset/snapshot.js";
+import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible, parseSubjectMix, trainingSubject, selectSubjectBalancedGroups } from "../src/dataset/snapshot.js";
 import { loadEvaluationSet, makeEvalGuard, pairHash, evalText } from "../src/dataset/evaluation-set.js";
 import { contentHash } from "../src/domain/article.js";
 import { corpusRowForArticle } from "../src/dataset/corpus-text.js";
@@ -28,6 +28,46 @@ const articleRow = (i, origin = "curated") => ({
   importance: "Normal",
   origin,
   createdAt: new Date().toISOString(),
+});
+
+test("subject-balanced fresh selection respects quotas without duplication", () => {
+  assert.equal(trainingSubject("history"), "history");
+  assert.equal(trainingSubject("astronomy"), "science");
+  assert.equal(trainingSubject("computer science"), "technology");
+  assert.equal(trainingSubject("politics"), "society");
+  assert.equal(trainingSubject("literature"), "arts");
+  assert.equal(trainingSubject("random-domain"), "general");
+  const mix = parseSubjectMix("general:35,history:17.5,science:15,technology:20,society:5,arts:7.5");
+  assert.equal(Math.round(Object.values(mix).reduce((n, v) => n + v, 0)), 100);
+
+  const groups = [];
+  let order = 0;
+  for (const [bucket, count, tokens] of [["general", 20, 400], ["history", 10, 400], ["science", 10, 400], ["technology", 10, 400], ["society", 3, 400], ["arts", 4, 400]]) {
+    for (let i = 0; i < count; i += 1) groups.push({
+      bucket,
+      articles: [{ articleId: `art_${bucket}_${i}`, text: "x".repeat(tokens * 4), domain: bucket }],
+      tokens,
+      order: order++,
+    });
+  }
+  const balanced = selectSubjectBalancedGroups(groups, { targetDocuments: 40, targetTokens: 16000, mix, limit: 100, strict: true });
+  assert.equal(balanced.selectedDocuments, balanced.articles.length);
+  assert.equal(new Set(balanced.articles.map((a) => a.articleId)).size, balanced.articles.length);
+  assert.equal(balanced.subjects.general.selectedDocuments, 14);
+  assert.equal(balanced.subjects.history.selectedDocuments, 7);
+  assert.equal(balanced.subjects.science.selectedDocuments, 6);
+  assert.equal(balanced.subjects.technology.selectedDocuments, 8);
+  assert.equal(balanced.subjects.society.selectedDocuments, 2);
+  assert.equal(balanced.subjects.arts.selectedDocuments, 3);
+  assert.equal(balanced.selectedDocuments, 40);
+  assert.equal(balanced.missingDocuments, 0);
+
+  const short = selectSubjectBalancedGroups(groups.filter((g) => g.bucket !== "arts"), { targetDocuments: 40, targetTokens: 16000, mix, limit: 100, strict: true });
+  assert.equal(short.subjects.arts.selectedDocuments, 0);
+  assert.equal(short.subjects.arts.missingDocuments, 3, "strict mode reports rather than fills a missing subject");
+  assert.deepEqual(short.missingSubjects, ["arts"]);
+  assert.deepEqual(short.uncoveredSubjects, ["arts"]);
+  assert.equal(short.articles.length > 0, true);
 });
 
 test("rowForArticle carries sourceâ†’curated provenance only when recorded", () => {

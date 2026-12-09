@@ -750,6 +750,19 @@ export async function executeFullRun({
     // continuous job treats this as a wait condition and polls, so an empty
     // snapshot manifest must not be appended on every cycle.
     if (!rows.length) throw noEligibleMaterial();
+    if (
+      config.trainSubjectBalanceEnabled &&
+      config.trainSubjectBalanceStrict &&
+      corpusStats?.subjectBalance?.uncoveredSubjects?.length
+    ) {
+      const err = new Error(
+        `subject-balanced selection is missing eligible material for: ${corpusStats.subjectBalance.uncoveredSubjects.join(", ")}`,
+      );
+      err.code = "INSUFFICIENT_SUBJECT_BALANCE";
+      err.missingSubjects = corpusStats.subjectBalance.uncoveredSubjects;
+      err.subjectBalance = corpusStats.subjectBalance;
+      throw err;
+    }
     // Corpus backfill (SNAPSHOT_INCLUDE_CONSUMED) may pad the snapshot with
     // already-consumed articles, but an incremental run must still be driven by
     // NEW material. Corpus-only retraining is a separate, explicit workflow;

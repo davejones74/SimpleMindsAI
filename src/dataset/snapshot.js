@@ -80,6 +80,206 @@ export function estimateTokenCount(text) {
   return Math.max(0, Math.ceil(String(text ?? "").length / 4));
 }
 
+export const TRAINING_SUBJECTS = Object.freeze([
+  "general",
+  "history",
+  "science",
+  "technology",
+  "society",
+  "arts",
+]);
+
+const SUBJECT_ALIASES = Object.freeze({
+  general: "general",
+  history: "history",
+  "ancient history": "history",
+  "world history": "history",
+  archaeology: "history",
+  biography: "history",
+  science: "science",
+  physics: "science",
+  chemistry: "science",
+  biology: "science",
+  astronomy: "science",
+  medicine: "science",
+  health: "science",
+  healthcare: "science",
+  nature: "science",
+  climate: "science",
+  environment: "science",
+  geography: "science",
+  mathematics: "science",
+  math: "science",
+  statistics: "science",
+  technology: "technology",
+  tech: "technology",
+  "computer science": "technology",
+  computers: "technology",
+  software: "technology",
+  engineering: "technology",
+  "machine learning": "technology",
+  "artificial intelligence": "technology",
+  internet: "technology",
+  security: "technology",
+  blockchain: "technology",
+  society: "society",
+  politics: "society",
+  government: "society",
+  business: "society",
+  finance: "society",
+  economics: "society",
+  law: "society",
+  education: "society",
+  news: "society",
+  art: "arts",
+  arts: "arts",
+  music: "arts",
+  literature: "arts",
+  philosophy: "arts",
+  religion: "arts",
+  film: "arts",
+  photography: "arts",
+  fiction: "arts",
+  poetry: "arts",
+  theater: "arts",
+  "applied arts and sciences": "arts",
+});
+
+const DEFAULT_SUBJECT_MIX_TEXT = "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5";
+
+/** Deterministic subject bucket used only for training-balance selection. */
+export function trainingSubject(domain) {
+  const raw = String(domain ?? "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
+  if (SUBJECT_ALIASES[raw]) return SUBJECT_ALIASES[raw];
+  if (raw.includes("history") || raw.includes("archaeolog")) return "history";
+  if (raw.includes("science") || raw.includes("physics") || raw.includes("chem") || raw.includes("biolog") || raw.includes("astro") || raw.includes("medic") || raw.includes("health")) return "science";
+  if (raw.includes("tech") || raw.includes("comput") || raw.includes("software") || raw.includes("engineering")) return "technology";
+  if (raw.includes("society") || raw.includes("politic") || raw.includes("business") || raw.includes("financ") || raw.includes("econom") || raw.includes("law") || raw.includes("education")) return "society";
+  if (raw.includes("art") || raw.includes("music") || raw.includes("literat") || raw.includes("philosoph") || raw.includes("religion")) return "arts";
+  return "general";
+}
+
+/** Parse `subject:percent,...` into the six fixed buckets. Percentages are
+ * normalised to 100 so an operator typo cannot silently oversubscribe. */
+export function parseSubjectMix(text = DEFAULT_SUBJECT_MIX_TEXT) {
+  const raw = {};
+  for (const part of String(text ?? "").split(",")) {
+    const [name, value] = part.split(":", 2);
+    const bucket = trainingSubject(name);
+    const pct = Number(value);
+    if (!Number.isFinite(pct) || pct <= 0) continue;
+    raw[bucket] = (raw[bucket] ?? 0) + pct;
+  }
+  if (!Object.keys(raw).length) return parseSubjectMix(DEFAULT_SUBJECT_MIX_TEXT);
+  const total = Object.values(raw).reduce((n, v) => n + v, 0);
+  const mix = {};
+  for (const bucket of TRAINING_SUBJECTS) mix[bucket] = ((raw[bucket] ?? 0) / total) * 100;
+  return mix;
+}
+
+/**
+ * Select whole source groups (never artificial duplicates) under token quotas.
+ * Strict mode does not borrow another subject's quota; the normal fresh-token
+ * floor then waits for genuinely balanced material instead of disguising a
+ * general-domain batch as balanced.
+ */
+export function selectSubjectBalancedGroups(groups, {
+  targetDocuments = 40,
+  targetTokens = 16000,
+  mix = parseSubjectMix(),
+  limit = Number.POSITIVE_INFINITY,
+  strict = true,
+} = {}) {
+  const targetDocs = Math.max(0, Number(targetDocuments) || 0);
+  const tokenGoal = Math.max(0, Number(targetTokens) || 0);
+  const buckets = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, []]));
+  for (const group of groups) {
+    const bucket = TRAINING_SUBJECTS.includes(group.bucket) ? group.bucket : "general";
+    buckets[bucket].push(group);
+  }
+  const selected = [];
+  const subjects = {};
+  let selectedDocuments = 0;
+  for (const bucket of TRAINING_SUBJECTS) {
+    const quotaDocuments = Math.max(0, Math.round(targetDocs * (Number(mix[bucket]) || 0) / 100));
+    const ordered = [...buckets[bucket]].sort((a, b) => {
+      const ap = a.priority ? 0 : 1;
+      const bp = b.priority ? 0 : 1;
+      return ap - bp || (a.order ?? 0) - (b.order ?? 0);
+    });
+    let tokens = 0;
+    let documents = 0;
+    let groupsTaken = 0;
+    for (const group of ordered) {
+      if (documents >= quotaDocuments) break;
+      // A whole source group is the atomic unit. Skip one that would overshoot
+      // this subject's document quota rather than letting it dominate the mix.
+      if (documents + group.articles.length > quotaDocuments) continue;
+      if (selectedDocuments + group.articles.length > limit) break;
+      selected.push(group);
+      tokens += group.tokens;
+      documents += group.articles.length;
+      selectedDocuments += group.articles.length;
+      groupsTaken += 1;
+    }
+    subjects[bucket] = {
+      targetDocuments: quotaDocuments,
+      selectedDocuments: documents,
+      missingDocuments: Math.max(0, quotaDocuments - documents),
+      selectedTokens: tokens,
+      groups: groupsTaken,
+      availableGroups: buckets[bucket].length,
+    };
+  }
+  if (!strict) {
+    const leftovers = groups
+      .filter((g) => !selected.includes(g))
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    let totalTokens = selected.reduce((n, g) => n + g.tokens, 0);
+    for (const group of leftovers) {
+      if (totalTokens >= tokenGoal || selectedDocuments >= targetDocs) break;
+      if (selectedDocuments + group.articles.length > Math.min(limit, targetDocs)) continue;
+      selected.push(group);
+      selectedDocuments += group.articles.length;
+      totalTokens += group.tokens;
+      const bucket = TRAINING_SUBJECTS.includes(group.bucket) ? group.bucket : "general";
+      subjects[bucket].selectedDocuments += group.articles.length;
+      subjects[bucket].selectedTokens += group.tokens;
+      subjects[bucket].missingDocuments = Math.max(0, subjects[bucket].targetDocuments - subjects[bucket].selectedDocuments);
+      subjects[bucket].groups += 1;
+    }
+  }
+  const orderedSelected = [...selected].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const articles = orderedSelected.flatMap((g) => g.articles).slice(0, limit);
+  const selectedTokens = orderedSelected.reduce((n, g) => n + g.tokens, 0);
+  const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
+  return {
+    articles,
+    subjects,
+    targetDocuments: targetDocs,
+    selectedDocuments: articles.length,
+    selectedTokens,
+    targetTokens: tokenGoal,
+    shortfallDocuments: missingDocuments,
+    shortfallTokens: Math.max(0, tokenGoal - selectedTokens),
+    missingDocuments,
+    missingSubjects: Object.entries(subjects).filter(([, s]) => s.missingDocuments > 0).map(([name]) => name),
+    uncoveredSubjects: Object.entries(subjects).filter(([, s]) => s.selectedDocuments === 0).map(([name]) => name),
+  };
+}
+
+/** Summarise actual selected fresh rows by subject (regardless of mode). */
+export function summarizeSubjectDistribution(articles) {
+  const documents = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
+  const tokens = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
+  for (const article of articles) {
+    const bucket = trainingSubject(article.domain);
+    documents[bucket] += 1;
+    tokens[bucket] += estimateTokenCount(article.text);
+  }
+  return { documents, tokens };
+}
+
 /**
  * Eligibility for REUSED (already-consumed) rows selected as replay or
  * validation. The fresh delta is filtered at ingest; this is the same policy
@@ -354,12 +554,15 @@ export function collectRowsFromArticles(
   let attemptedFreshExcluded = 0;
   let strictCandidateFreshArticles = 0;
   let strictAttemptedExcluded = 0;
+  let subjectBalance = null;
 
   const drain = (consumed, target, { replayOnlyOnly = false, preferUnexposed = null } = {}) => {
     const preferred = [];
     const fallback = [];
     const priority = preferUnexposed instanceof Set && preferUnexposed.size > 0 ? preferUnexposed : null;
     const freshCandidates = [];
+    const balancedGroups = [];
+    let balanceOrder = 0;
     let cursor = null;
     while (true) {
       const { items, nextCursor } = store.articlesPage({
@@ -470,11 +673,43 @@ export function collectRowsFromArticles(
         }
         continue;
       }
+      if (config.trainSubjectBalanceEnabled) {
+        balancedGroups.push({
+          bucket: trainingSubject(source.domain),
+          articles: [...group],
+          tokens: estimateTokenCount(groupText),
+          priority: Boolean(priority && group.some((a) => !priority.has(a.articleId))),
+          order: balanceOrder++,
+        });
+        // Stop only once every subject has enough candidate mass; a sparse
+        // subject forces a full scan rather than letting general material win.
+        if (config.trainSubjectBalanceEnabled) {
+          const mix = parseSubjectMix(config.trainSubjectBalanceMix);
+          const targetDocs = Math.max(0, Number(config.trainSubjectBalanceTargetDocuments) || 0);
+          const available = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
+          for (const entry of balancedGroups) available[entry.bucket] += entry.articles.length;
+          const satisfied = TRAINING_SUBJECTS.every((s) =>
+            available[s] >= Math.max(1, Math.round(targetDocs * (Number(mix[s]) || 0) / 100)) * 1.5
+          );
+          if (satisfied) break;
+        }
+        continue;
+      }
       for (const a of group) {
         if (priority && !priority.has(a.articleId)) preferred.push(a);
         else fallback.push(a);
       }
       if (preferred.length >= target) break;
+    }
+    if (config.trainSubjectBalanceEnabled) {
+      subjectBalance = selectSubjectBalancedGroups(balancedGroups, {
+        targetDocuments: config.trainSubjectBalanceTargetDocuments,
+        targetTokens: config.trainSubjectBalanceTargetTokens,
+        mix: parseSubjectMix(config.trainSubjectBalanceMix),
+        limit: target,
+        strict: config.trainSubjectBalanceStrict !== false,
+      });
+      return subjectBalance.articles;
     }
     if (!priority) return fallback.slice(0, target);
     if (preferred.length >= target) return preferred.slice(0, target);
@@ -633,6 +868,12 @@ export function collectRowsFromArticles(
       })(),
       freshDistinctSources,
       freshTopSourceShare,
+      ...(config.trainSubjectBalanceEnabled
+        ? {
+            freshSubjectDistribution: summarizeSubjectDistribution(chosenFresh),
+            subjectBalance,
+          }
+        : {}),
       sourceCapRemoved: capped.removed.length,
       attemptedFreshExcluded,
       attemptedFreshIds: attemptedFreshIds.size,

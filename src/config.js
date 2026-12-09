@@ -422,6 +422,20 @@ export const config = {
   // ---- Training run ----
   batchSize: num("BATCH_SIZE", 64),
   snapshotLimit: num("SNAPSHOT_LIMIT", 256),
+  // Opt-in subject-balanced fresh selection. When enabled, the selector targets
+  // a reproducible token share across the six training subjects instead of
+  // taking whatever the store iteration order supplies first. The default mix
+  // mirrors the successful offline C experiment. Strict mode leaves a subject
+  // short rather than letting another subject fill its share; the fresh-token
+  // floor then waits for genuinely balanced material.
+  trainSubjectBalanceEnabled: bool("TRAIN_SUBJECT_BALANCE_ENABLED", false),
+  trainSubjectBalanceTargetTokens: num("TRAIN_SUBJECT_BALANCE_TARGET_TOKENS", 16000),
+  trainSubjectBalanceTargetDocuments: num("TRAIN_SUBJECT_BALANCE_TARGET_DOCUMENTS", 40),
+  trainSubjectBalanceMix: env(
+    "TRAIN_SUBJECT_BALANCE_MIX",
+    "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5",
+  ),
+  trainSubjectBalanceStrict: bool("TRAIN_SUBJECT_BALANCE_STRICT", true),
   // Snapshot corpus policy. false (default, proven): a snapshot contains only
   // REVIEWED-and-unconsumed articles, i.e. the DELTA produced since the last
   // run. true: the snapshot also backfills already-consumed REVIEWED articles

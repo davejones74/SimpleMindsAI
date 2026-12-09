@@ -197,7 +197,8 @@ export function classifyTrend(validation, training = null, thresholds = {}) {
     const a = ts.initialValidationLoss;
     const b = ts.finalValidationLoss;
     if (Number.isFinite(a) && Number.isFinite(b)) {
-      const finalStep = Number.isInteger(ts.stepsCompleted) && ts.stepsCompleted > 0 ? ts.stepsCompleted - 1 : 0;
+      const computedSteps = Number.isInteger(ts.computedStepsCompleted) ? ts.computedStepsCompleted : ts.stepsCompleted;
+      const finalStep = Number.isInteger(computedSteps) && computedSteps > 0 ? computedSteps - 1 : 0;
       validation.push({ step: 0, loss: a });
       validation.push({ step: finalStep, loss: b });
       sampling = "endpoints";
@@ -207,7 +208,8 @@ export function classifyTrend(validation, training = null, thresholds = {}) {
     validationSeries: validation,
     trainingSeries: finitePoints(ts.history, "loss"),
     sampling,
-    stepsCompleted: Number.isInteger(ts.stepsCompleted) ? ts.stepsCompleted : null,
+    stepsCompleted: Number.isInteger(ts.computedStepsCompleted) ? ts.computedStepsCompleted : Number.isInteger(ts.stepsCompleted) ? ts.stepsCompleted : null,
+    checkpointStepsCompleted: Number.isInteger(ts.checkpointStepsCompleted) ? ts.checkpointStepsCompleted : null,
     resumedFromStep: Number.isInteger(ts.resumedFromStep) ? ts.resumedFromStep : null,
     evalEvery: Number.isInteger(ts.config?.evalEvery) ? ts.config.evalEvery : 0,
     initialValidationLoss: Number.isFinite(ts.initialValidationLoss) ? ts.initialValidationLoss : null,
@@ -306,7 +308,7 @@ export function selectEffectiveVersion(versions, { requested = null, active = nu
   if (active && committed.some((v) => v.version === active)) {
     return { requested: null, effective: active, default: true };
   }
-  const trained = [...committed].reverse().filter((v) => v.trainState?.stepsCompleted > 0);
+  const trained = [...committed].reverse().filter((v) => (v.trainState?.computedStepsCompleted ?? v.trainState?.stepsCompleted) > 0);
   const fallback = trained[0] ?? committed[committed.length - 1] ?? null;
   if (!fallback) return null;
   return { requested: null, effective: fallback.version, default: true };

@@ -269,7 +269,7 @@ export async function buildKnowledgeAccumulation({ store, registry, pythonStoreP
     training: latest ? {
       runId: latest.runId,
       status: latest.status,
-      steps: workingVersionMeta?.trainState?.stepsCompleted ?? latestRun?.trainingBudget?.completedSteps ?? latestRun?.trainingBudget?.steps ?? null,
+      steps: workingVersionMeta?.trainState?.computedStepsCompleted ?? workingVersionMeta?.trainState?.stepsCompleted ?? latestRun?.trainingBudget?.completedSteps ?? latestRun?.trainingBudget?.steps ?? null,
       plannedSteps: latestRun?.trainingBudget?.steps ?? null,
       tokensPresented: latestRun?.corpusPreflight?.tokensSeen ?? latestContribution?.trainTokensSeen ?? null,
       uniqueTokens: latestRun?.corpusPreflight?.uniqueTokens ?? null,

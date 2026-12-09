@@ -83,6 +83,7 @@ const NO_MATERIAL_CODES = new Set([
   "INSUFFICIENT_VALIDATION_BANK",
   "INVALID_VALIDATION_BANK",
   "VALIDATION_BANK_OVERLAP",
+  "INSUFFICIENT_SUBJECT_BALANCE",
 ]);
 
 const MATERIAL_WAIT = {
@@ -98,6 +99,7 @@ const MATERIAL_WAIT = {
   INSUFFICIENT_VALIDATION_BANK: { phase: "waiting-for-validation-bank", reason: "insufficient-validation-bank" },
   INVALID_VALIDATION_BANK: { phase: "waiting-for-validation-bank", reason: "invalid-validation-bank" },
   VALIDATION_BANK_OVERLAP: { phase: "waiting-for-validation-bank", reason: "validation-bank-overlap" },
+  INSUFFICIENT_SUBJECT_BALANCE: { phase: "waiting-for-diverse-material", reason: "insufficient-subject-balance" },
 };
 
 /**

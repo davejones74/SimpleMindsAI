@@ -630,7 +630,7 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
       // Only published versions have a readable train-state. Rejected candidates
       // deliberately have no version directory, so these stay null rather than
       // being inferred from the frozen evaluation score.
-      e.trainingSteps = pv?.trainState?.stepsCompleted ?? null;
+      e.trainingSteps = pv?.trainState?.computedStepsCompleted ?? pv?.trainState?.stepsCompleted ?? null;
       e.validationLoss = pv?.trainState?.finalValidationLoss ?? null;
       e.versionCommittedAt = pv?.committedAt ?? null;
       if (e.tokensSeen == null && Number.isFinite(pv?.trainState?.tokensSeen)) {
@@ -644,15 +644,16 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
     // run-events chart therefore uses run sequence/timestamp, never this field.
     const stepsByVersion = new Map(lineageVersions.map((v) => [v.version, v]));
     const lineageStepsEnd = lineageVersions.reduce((acc, v) => {
-      const s = v.trainState?.stepsCompleted;
+      const s = v.trainState?.computedStepsCompleted ?? v.trainState?.stepsCompleted;
       return Number.isInteger(s) && s > 0 ? Math.max(acc, s - 1) : acc;
     }, null);
     const lineageEnd = validationChain.to ?? trainingChain.to ?? lineageStepsEnd ?? null;
     for (const e of events) {
       const seg = e.version ? stepsByVersion.get(e.version) : null;
       const offset = e.version ? versionOffset.get(e.version) ?? 0 : 0;
-      const own = Number.isInteger(seg?.trainState?.stepsCompleted) && seg.trainState.stepsCompleted > 0
-        ? seg.trainState.stepsCompleted - 1
+      const ownSteps = seg?.trainState?.computedStepsCompleted ?? seg?.trainState?.stepsCompleted;
+      const own = Number.isInteger(ownSteps) && ownSteps > 0
+        ? ownSteps - 1
         : null;
       e.step = own !== null ? offset + own : lineageEnd;
       e.stepBasis = own !== null ? "run-final-step" : "lineage-end";
@@ -1164,7 +1165,8 @@ export function attachAdmin({ app, store, registry, governance, chat, conversati
         artifactName: v.artifactName ?? null,
         artifactNameError: v.artifactNameError ?? null,
         parentVersion: v.trainState?.parentVersion ?? null,
-        stepsCompleted: v.trainState?.stepsCompleted ?? null,
+        stepsCompleted: v.trainState?.computedStepsCompleted ?? v.trainState?.stepsCompleted ?? null,
+        checkpointStepsCompleted: v.trainState?.checkpointStepsCompleted ?? null,
         initialValidationLoss: v.initialValidationLoss ?? null,
         finalValidationLoss: v.finalValidationLoss ?? null,
       })),

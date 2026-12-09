@@ -616,6 +616,7 @@ export function buildRunDetail(event, { byRun = new Map(), pyByVersion = new Map
   const statusNote = event?.statusNote ?? null;
   const validationLoss = event?.validationLoss ?? pyVersion?.trainState?.finalValidationLoss ?? null;
   const trainingSteps = event?.trainingSteps
+    ?? pyVersion?.trainState?.computedStepsCompleted
     ?? pyVersion?.trainState?.stepsCompleted
     ?? run?.trainingBudget?.steps
     ?? null;
