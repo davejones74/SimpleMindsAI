@@ -50,7 +50,7 @@ test("subject-balanced fresh selection respects quotas without duplication", () 
       order: order++,
     });
   }
-  const balanced = selectSubjectBalancedGroups(groups, { targetDocuments: 40, targetTokens: 16000, mix, limit: 100, strict: true });
+  const balanced = selectSubjectBalancedGroups(groups, { targetDocuments: 40, mix, limit: 100, strict: true });
   assert.equal(balanced.selectedDocuments, balanced.articles.length);
   assert.equal(new Set(balanced.articles.map((a) => a.articleId)).size, balanced.articles.length);
   assert.equal(balanced.subjects.general.selectedDocuments, 14);
@@ -62,12 +62,23 @@ test("subject-balanced fresh selection respects quotas without duplication", () 
   assert.equal(balanced.selectedDocuments, 40);
   assert.equal(balanced.missingDocuments, 0);
 
-  const short = selectSubjectBalancedGroups(groups.filter((g) => g.bucket !== "arts"), { targetDocuments: 40, targetTokens: 16000, mix, limit: 100, strict: true });
+  const short = selectSubjectBalancedGroups(groups.filter((g) => g.bucket !== "arts"), { targetDocuments: 40, mix, limit: 100, strict: true });
   assert.equal(short.subjects.arts.selectedDocuments, 0);
   assert.equal(short.subjects.arts.missingDocuments, 3, "strict mode reports rather than fills a missing subject");
   assert.deepEqual(short.missingSubjects, ["arts"]);
   assert.deepEqual(short.uncoveredSubjects, ["arts"]);
   assert.equal(short.articles.length > 0, true);
+
+  const huge = Array.from({ length: 30 }, (_, i) => ({
+    bucket: "general",
+    articles: [{ articleId: `huge_${i}`, text: "x".repeat(20_000), domain: "general" }],
+    tokens: 5000,
+    order: i,
+  }));
+  const capped = selectSubjectBalancedGroups(huge, { targetDocuments: 40, mix, limit: 100, strict: true });
+  assert.equal(capped.subjects.general.selectedDocuments, 14, "document quotas cap the dominant subject");
+  assert.equal(capped.selectedTokens, 14 * 5000);
+  assert.ok(capped.missingDocuments > 0, "underfill is reported when whole groups cannot satisfy other subjects");
 });
 
 test("rowForArticle carries sourceâ†’curated provenance only when recorded", () => {

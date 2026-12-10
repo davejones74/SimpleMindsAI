@@ -953,6 +953,37 @@ test("evaluation-only pending run leaves active.json byte-identical", async () =
   });
 });
 
+test("subject-balanced selection refuses a short subject mix before creating a run", async () => {
+  await withConfig({
+    ...baseConfig,
+    trainSubjectBalanceEnabled: true,
+    trainSubjectBalanceTargetDocuments: 40,
+    trainSubjectBalanceStrict: true,
+    trainSubjectBalanceMix: "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5",
+  }, async () => {
+    const { registry, store, options, fake, setActive } = await setup();
+    await assert.rejects(
+      executeFullRun({
+        registry,
+        options,
+        deps: {
+          store,
+          trainer: fake.trainer,
+          evaluateLoss: fake.evaluateLoss,
+          setActive,
+          evalSeed: async () => [
+            { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+            { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+          ],
+        },
+      }),
+      (err) => err?.code === "INSUFFICIENT_SUBJECT_BALANCE" && err.missingSubjects?.length > 0,
+    );
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("evaluation-only working bootstrap requires explicit approval before advancing working", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup();

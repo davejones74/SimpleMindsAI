@@ -4,7 +4,7 @@ import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { config } from "../config.js";
 import { createHash } from "node:crypto";
 import { contentHash } from "../domain/article.js";
-import { collectRowsFromArticles, buildSnapshot, trimReplayToFreshTarget, estimateTokenCount } from "../dataset/snapshot.js";
+import { collectRowsFromArticles, buildSnapshot, trimReplayToFreshTarget, estimateTokenCount, summarizeSubjectBalance, summarizeSubjectDistribution } from "../dataset/snapshot.js";
 import { applyDiversityCaps } from "../dataset/diversity.js";
 import { loadActiveValidationBank, assertValidationBankDisjoint } from "../dataset/validation-bank.js";
 import { buildPartition, InsufficientValidationError } from "../dataset/partition.js";
@@ -750,19 +750,6 @@ export async function executeFullRun({
     // continuous job treats this as a wait condition and polls, so an empty
     // snapshot manifest must not be appended on every cycle.
     if (!rows.length) throw noEligibleMaterial();
-    if (
-      config.trainSubjectBalanceEnabled &&
-      config.trainSubjectBalanceStrict &&
-      corpusStats?.subjectBalance?.uncoveredSubjects?.length
-    ) {
-      const err = new Error(
-        `subject-balanced selection is missing eligible material for: ${corpusStats.subjectBalance.uncoveredSubjects.join(", ")}`,
-      );
-      err.code = "INSUFFICIENT_SUBJECT_BALANCE";
-      err.missingSubjects = corpusStats.subjectBalance.uncoveredSubjects;
-      err.subjectBalance = corpusStats.subjectBalance;
-      throw err;
-    }
     // Corpus backfill (SNAPSHOT_INCLUDE_CONSUMED) may pad the snapshot with
     // already-consumed articles, but an incremental run must still be driven by
     // NEW material. Corpus-only retraining is a separate, explicit workflow;
@@ -824,6 +811,28 @@ export async function executeFullRun({
       // set also prevents a later promotion from consuming the holdout.
       freshArticleIds = freshArticleIds.filter((id) => !validationIds.has(id));
       if (!freshArticleIds.length && !corpusOnly) throw noEligibleMaterial();
+    }
+
+    // Recompute subject balance from the FINAL fresh cohort after validation
+    // partitioning. A balance certified before validation removal could be stale.
+    if (config.trainSubjectBalanceEnabled && corpusStats?.subjectBalance) {
+      const finalFreshIds = new Set(freshArticleIds);
+      const finalFreshRows = rows.filter((row) => finalFreshIds.has(row.articleId) && row.corpusRole !== "validation");
+      const actualBalance = summarizeSubjectBalance(corpusStats.subjectBalance, finalFreshRows);
+      corpusStats = {
+        ...corpusStats,
+        subjectBalance: actualBalance,
+        freshSubjectDistribution: summarizeSubjectDistribution(finalFreshRows),
+      };
+      if (config.trainSubjectBalanceStrict && actualBalance?.missingDocuments > 0) {
+        const err = new Error(
+          `subject-balanced selection has insufficient eligible material for: ${(actualBalance.missingSubjects ?? []).join(", ")}`,
+        );
+        err.code = "INSUFFICIENT_SUBJECT_BALANCE";
+        err.missingSubjects = actualBalance.missingSubjects ?? [];
+        err.subjectBalance = actualBalance;
+        throw err;
+      }
     }
 
     if (!corpusOnly && !config.snapshotIncludeConsumed && config.trainReplayPercent > 0 && replayArticleIds.length) {

@@ -479,6 +479,10 @@ export async function buildKnowledgePipeline({
     }
   }
   const trainingStepsReady = trainMinSteps <= 0 || Boolean(trainingBudget?.meetsMinimum);
+  const subjectBalance = collected.stats?.subjectBalance ?? null;
+  const subjectBalanceReady = !config.trainSubjectBalanceEnabled ||
+    config.trainSubjectBalanceStrict !== true ||
+    (subjectBalance?.missingDocuments ?? 0) === 0;
   const blockers = [];
   if (!measured.authoritative) blockers.push({ code: "tokenizer", message: measured.reason });
   if (!packedOk) blockers.push({ code: "packed-preflight", message: packed?.error ?? packed?.code ?? "packed trainer preflight failed" });
@@ -493,6 +497,12 @@ export async function buildKnowledgePipeline({
   if (validationBankEvalOverlap) blockers.push({ code: "validation-bank-eval-overlap", message: "validation bank overlaps the frozen evaluation set" });
   if (!sourceDiversityReady) blockers.push({ code: "source-diversity", message: `${freshSourceIds.size}/${requiredDistinctSources} distinct source(s)` });
   if (freshTokens < requiredFreshTokens) blockers.push({ code: "fresh-tokens", message: `${freshTokens}/${requiredFreshTokens} fresh token(s)` });
+  if (!subjectBalanceReady) {
+    blockers.push({
+      code: "subject-balance",
+      message: `subject-balanced fresh supply is short for: ${(subjectBalance?.missingSubjects ?? []).join(", ") || "unknown"}`,
+    });
+  }
   if (!minimumTokensReady) blockers.push({ code: "training-tokens", message: `${trainingTokens}/${minimumTokens} training token(s)` });
   if (!trainingStepsReady) blockers.push({ code: "training-steps", message: trainMinSteps <= 0 ? "training step preflight unavailable" : (trainingBudget?.minimumReason ?? `planned steps do not meet TRAIN_MIN_STEPS=${trainMinSteps}`) });
   const missingFreshTokens = Math.max(0, requiredFreshTokens - freshTokens);
@@ -613,6 +623,8 @@ export async function buildKnowledgePipeline({
       freshPublisherIds,
       freshSubjects: freshSubjectIds.length,
       freshSubjectIds,
+      subjectBalance,
+      freshSubjectDistribution: collected.stats?.freshSubjectDistribution ?? null,
       selectorFreshArticles: selectorFreshArticleIds.length,
       selectorFreshTokens,
       selectorFreshArticleIds,

@@ -185,13 +185,11 @@ export function parseSubjectMix(text = DEFAULT_SUBJECT_MIX_TEXT) {
  */
 export function selectSubjectBalancedGroups(groups, {
   targetDocuments = 40,
-  targetTokens = 16000,
   mix = parseSubjectMix(),
   limit = Number.POSITIVE_INFINITY,
   strict = true,
 } = {}) {
   const targetDocs = Math.max(0, Number(targetDocuments) || 0);
-  const tokenGoal = Math.max(0, Number(targetTokens) || 0);
   const buckets = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, []]));
   for (const group of groups) {
     const bucket = TRAINING_SUBJECTS.includes(group.bucket) ? group.bucket : "general";
@@ -200,6 +198,7 @@ export function selectSubjectBalancedGroups(groups, {
   const selected = [];
   const subjects = {};
   let selectedDocuments = 0;
+  let selectedTokens = 0;
   for (const bucket of TRAINING_SUBJECTS) {
     const quotaDocuments = Math.max(0, Math.round(targetDocs * (Number(mix[bucket]) || 0) / 100));
     const ordered = [...buckets[bucket]].sort((a, b) => {
@@ -213,13 +212,16 @@ export function selectSubjectBalancedGroups(groups, {
     for (const group of ordered) {
       if (documents >= quotaDocuments) break;
       // A whole source group is the atomic unit. Skip one that would overshoot
-      // this subject's document quota rather than letting it dominate the mix.
+      // this subject's document quota, the overall document target, the row
+      // limit, or the token budget rather than letting one long source dominate.
       if (documents + group.articles.length > quotaDocuments) continue;
       if (selectedDocuments + group.articles.length > limit) break;
+      if (selectedDocuments + group.articles.length > targetDocs) continue;
       selected.push(group);
       tokens += group.tokens;
       documents += group.articles.length;
       selectedDocuments += group.articles.length;
+      selectedTokens += group.tokens;
       groupsTaken += 1;
     }
     subjects[bucket] = {
@@ -235,13 +237,12 @@ export function selectSubjectBalancedGroups(groups, {
     const leftovers = groups
       .filter((g) => !selected.includes(g))
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    let totalTokens = selected.reduce((n, g) => n + g.tokens, 0);
     for (const group of leftovers) {
-      if (totalTokens >= tokenGoal || selectedDocuments >= targetDocs) break;
+      if (selectedDocuments >= targetDocs) break;
       if (selectedDocuments + group.articles.length > Math.min(limit, targetDocs)) continue;
       selected.push(group);
       selectedDocuments += group.articles.length;
-      totalTokens += group.tokens;
+      selectedTokens += group.tokens;
       const bucket = TRAINING_SUBJECTS.includes(group.bucket) ? group.bucket : "general";
       subjects[bucket].selectedDocuments += group.articles.length;
       subjects[bucket].selectedTokens += group.tokens;
@@ -251,20 +252,57 @@ export function selectSubjectBalancedGroups(groups, {
   }
   const orderedSelected = [...selected].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const articles = orderedSelected.flatMap((g) => g.articles).slice(0, limit);
-  const selectedTokens = orderedSelected.reduce((n, g) => n + g.tokens, 0);
+  const actualTokens = orderedSelected.reduce((n, g) => n + g.tokens, 0);
   const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
   return {
     articles,
     subjects,
     targetDocuments: targetDocs,
     selectedDocuments: articles.length,
-    selectedTokens,
-    targetTokens: tokenGoal,
+    selectedTokens: actualTokens,
     shortfallDocuments: missingDocuments,
-    shortfallTokens: Math.max(0, tokenGoal - selectedTokens),
     missingDocuments,
     missingSubjects: Object.entries(subjects).filter(([, s]) => s.missingDocuments > 0).map(([name]) => name),
     uncoveredSubjects: Object.entries(subjects).filter(([, s]) => s.selectedDocuments === 0).map(([name]) => name),
+  };
+}
+
+/** Recompute balance evidence from the FINAL fresh rows (after caps and
+ * validation-bank removal), so the manifest cannot certify a stale mix. */
+export function summarizeSubjectBalance(balance, articles) {
+  if (!balance) return null;
+  const subjects = {};
+  for (const bucket of TRAINING_SUBJECTS) {
+    const targetDocuments = Number(balance.subjects?.[bucket]?.targetDocuments ?? 0);
+    subjects[bucket] = {
+      ...(balance.subjects?.[bucket] ?? {}),
+      targetDocuments,
+      selectedDocuments: 0,
+      selectedTokens: 0,
+      missingDocuments: targetDocuments,
+    };
+  }
+  for (const article of articles) {
+    const bucket = trainingSubject(article.domain);
+    subjects[bucket].selectedDocuments += 1;
+    subjects[bucket].selectedTokens += estimateTokenCount(article.text);
+  }
+  for (const bucket of TRAINING_SUBJECTS) {
+    subjects[bucket].missingDocuments = Math.max(0, subjects[bucket].targetDocuments - subjects[bucket].selectedDocuments);
+  }
+  const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
+  const selectedTokens = articles.reduce((n, a) => n + estimateTokenCount(a.text), 0);
+  return {
+    ...balance,
+    subjects,
+    selectedDocuments: articles.length,
+    selectedTokens,
+    missingDocuments,
+    missingSubjects: Object.entries(subjects).filter(([, s]) => s.missingDocuments > 0).map(([name]) => name),
+    uncoveredSubjects: Object.entries(subjects)
+      .filter(([, s]) => s.targetDocuments > 0 && s.selectedDocuments === 0)
+      .map(([name]) => name),
+    shortfallDocuments: missingDocuments,
   };
 }
 
@@ -681,18 +719,8 @@ export function collectRowsFromArticles(
           priority: Boolean(priority && group.some((a) => !priority.has(a.articleId))),
           order: balanceOrder++,
         });
-        // Stop only once every subject has enough candidate mass; a sparse
-        // subject forces a full scan rather than letting general material win.
-        if (config.trainSubjectBalanceEnabled) {
-          const mix = parseSubjectMix(config.trainSubjectBalanceMix);
-          const targetDocs = Math.max(0, Number(config.trainSubjectBalanceTargetDocuments) || 0);
-          const available = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
-          for (const entry of balancedGroups) available[entry.bucket] += entry.articles.length;
-          const satisfied = TRAINING_SUBJECTS.every((s) =>
-            available[s] >= Math.max(1, Math.round(targetDocs * (Number(mix[s]) || 0) / 100)) * 1.5
-          );
-          if (satisfied) break;
-        }
+        // Scan all eligible fresh groups: a later unexposed group may be the
+        // only material for a sparse subject or a preferred prospective source.
         continue;
       }
       for (const a of group) {
@@ -704,7 +732,6 @@ export function collectRowsFromArticles(
     if (config.trainSubjectBalanceEnabled) {
       subjectBalance = selectSubjectBalancedGroups(balancedGroups, {
         targetDocuments: config.trainSubjectBalanceTargetDocuments,
-        targetTokens: config.trainSubjectBalanceTargetTokens,
         mix: parseSubjectMix(config.trainSubjectBalanceMix),
         limit: target,
         strict: config.trainSubjectBalanceStrict !== false,
@@ -848,6 +875,12 @@ export function collectRowsFromArticles(
     retained = rows.filter((row) => row.corpusRole !== "train").length;
   }
 
+  const finalFreshIdSet = new Set(freshArticleIds);
+  const finalFreshRows = rows.filter((row) => finalFreshIdSet.has(row.articleId) && row.corpusRole !== "validation");
+  const finalSubjectDistribution = summarizeSubjectDistribution(finalFreshRows);
+  const finalSubjectBalance = config.trainSubjectBalanceEnabled
+    ? summarizeSubjectBalance(subjectBalance, finalFreshRows)
+    : null;
   return {
     rows,
     freshArticleIds,
@@ -870,8 +903,8 @@ export function collectRowsFromArticles(
       freshTopSourceShare,
       ...(config.trainSubjectBalanceEnabled
         ? {
-            freshSubjectDistribution: summarizeSubjectDistribution(chosenFresh),
-            subjectBalance,
+            freshSubjectDistribution: finalSubjectDistribution,
+            subjectBalance: finalSubjectBalance,
           }
         : {}),
       sourceCapRemoved: capped.removed.length,

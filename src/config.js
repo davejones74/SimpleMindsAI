@@ -429,7 +429,6 @@ export const config = {
   // short rather than letting another subject fill its share; the fresh-token
   // floor then waits for genuinely balanced material.
   trainSubjectBalanceEnabled: bool("TRAIN_SUBJECT_BALANCE_ENABLED", false),
-  trainSubjectBalanceTargetTokens: num("TRAIN_SUBJECT_BALANCE_TARGET_TOKENS", 16000),
   trainSubjectBalanceTargetDocuments: num("TRAIN_SUBJECT_BALANCE_TARGET_DOCUMENTS", 40),
   trainSubjectBalanceMix: env(
     "TRAIN_SUBJECT_BALANCE_MIX",
