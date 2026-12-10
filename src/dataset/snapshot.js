@@ -212,8 +212,8 @@ export function selectSubjectBalancedGroups(groups, {
     for (const group of ordered) {
       if (documents >= quotaDocuments) break;
       // A whole source group is the atomic unit. Skip one that would overshoot
-      // this subject's document quota, the overall document target, the row
-      // limit, or the token budget rather than letting one long source dominate.
+      // this subject's document quota, the overall document target, or the row
+      // limit rather than letting one long source dominate.
       if (documents + group.articles.length > quotaDocuments) continue;
       if (selectedDocuments + group.articles.length > limit) break;
       if (selectedDocuments + group.articles.length > targetDocs) continue;

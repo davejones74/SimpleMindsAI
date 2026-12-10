@@ -7,7 +7,7 @@ import path from "node:path";
 import { config } from "../src/config.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
 import { ArticleStore } from "../src/storage/article-store.js";
-import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible, parseSubjectMix, trainingSubject, selectSubjectBalancedGroups } from "../src/dataset/snapshot.js";
+import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible, parseSubjectMix, trainingSubject, selectSubjectBalancedGroups, summarizeSubjectBalance } from "../src/dataset/snapshot.js";
 import { loadEvaluationSet, makeEvalGuard, pairHash, evalText } from "../src/dataset/evaluation-set.js";
 import { contentHash } from "../src/domain/article.js";
 import { corpusRowForArticle } from "../src/dataset/corpus-text.js";
@@ -61,6 +61,11 @@ test("subject-balanced fresh selection respects quotas without duplication", () 
   assert.equal(balanced.subjects.arts.selectedDocuments, 3);
   assert.equal(balanced.selectedDocuments, 40);
   assert.equal(balanced.missingDocuments, 0);
+  const filteredHistory = balanced.articles.filter((a) => trainingSubject(a.domain) !== "history" || a.articleId.endsWith("_0"));
+  const recomputed = summarizeSubjectBalance(balanced, filteredHistory);
+  assert.equal(recomputed.subjects.history.selectedDocuments, 1);
+  assert.equal(recomputed.subjects.history.missingDocuments, 6, "post-selection filters must update balance evidence");
+  assert.ok(recomputed.missingDocuments > 0);
 
   const short = selectSubjectBalancedGroups(groups.filter((g) => g.bucket !== "arts"), { targetDocuments: 40, mix, limit: 100, strict: true });
   assert.equal(short.subjects.arts.selectedDocuments, 0);

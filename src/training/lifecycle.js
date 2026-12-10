@@ -1089,6 +1089,29 @@ export async function executeFullRun({
       }
     }
 
+    // Recompute the final subject mix after tokenizer-authoritative diversity
+    // caps. A subject can be removed here even though the pre-cap cohort passed.
+    if (config.trainSubjectBalanceEnabled && corpusStats?.subjectBalance) {
+      const finalFreshIds = new Set(freshArticleIds);
+      const finalFreshRows = snapshot.rows.filter((row) => finalFreshIds.has(row.articleId) && row.corpusRole !== "validation");
+      const actualBalance = summarizeSubjectBalance(corpusStats.subjectBalance, finalFreshRows);
+      corpusStats = {
+        ...corpusStats,
+        subjectBalance: actualBalance,
+        freshSubjectDistribution: summarizeSubjectDistribution(finalFreshRows),
+      };
+      if (config.trainSubjectBalanceStrict && actualBalance?.missingDocuments > 0) {
+        const err = new Error(
+          `subject-balanced selection has insufficient eligible material after final caps for: ${(actualBalance.missingSubjects ?? []).join(", ")}`,
+        );
+        err.code = "INSUFFICIENT_SUBJECT_BALANCE";
+        err.missingSubjects = actualBalance.missingSubjects ?? [];
+        err.subjectBalance = actualBalance;
+        throw err;
+      }
+    }
+
+    // ---- tokenizer-authoritative validation capacity ----
     // ---- tokenizer-authoritative validation capacity ----
     // The partition target is only an estimate. Measure the actual holdout with
     // the student tokenizer and, when it cannot form the requested blocks,

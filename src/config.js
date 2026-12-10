@@ -423,11 +423,10 @@ export const config = {
   batchSize: num("BATCH_SIZE", 64),
   snapshotLimit: num("SNAPSHOT_LIMIT", 256),
   // Opt-in subject-balanced fresh selection. When enabled, the selector targets
-  // a reproducible token share across the six training subjects instead of
+  // a reproducible document share across the six training subjects instead of
   // taking whatever the store iteration order supplies first. The default mix
-  // mirrors the successful offline C experiment. Strict mode leaves a subject
-  // short rather than letting another subject fill its share; the fresh-token
-  // floor then waits for genuinely balanced material.
+  // mirrors the successful offline C experiment. Strict mode waits for any
+  // subject that is short rather than letting another subject fill its share.
   trainSubjectBalanceEnabled: bool("TRAIN_SUBJECT_BALANCE_ENABLED", false),
   trainSubjectBalanceTargetDocuments: num("TRAIN_SUBJECT_BALANCE_TARGET_DOCUMENTS", 40),
   trainSubjectBalanceMix: env(

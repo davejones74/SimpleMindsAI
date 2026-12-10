@@ -953,6 +953,56 @@ test("evaluation-only pending run leaves active.json byte-identical", async () =
   });
 });
 
+test("subject-balanced selection refuses a partial shortfall even when every subject is present", async () => {
+  await withConfig({
+    ...baseConfig,
+    snapshotLimit: 100,
+    trainSubjectBalanceEnabled: true,
+    trainSubjectBalanceTargetDocuments: 40,
+    trainSubjectBalanceStrict: true,
+    trainSubjectBalanceMix: "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5",
+  }, async () => {
+    const registry = await RegistryStore.open(tmp());
+    const store = await ArticleStore.open(tmp());
+    const counts = { general: 20, history: 1, science: 10, technology: 10, society: 3, arts: 4 };
+    let n = 0;
+    for (const [domain, count] of Object.entries(counts)) {
+      for (let i = 0; i < count; i += 1) {
+        const text = `Article ${n}. ` + Array.from({ length: 20 }, (_, j) => `Unique ${domain} sentence ${n}-${j} discusses topic ${n * 31 + j} with a complete clause.`).join(" ");
+        const a = await store.ingestArticle({
+          text,
+          domain,
+          sourceUrl: `https://example.test/${domain}-${i}-${n}`,
+          fetchedContentHash: `fetched-${domain}-${i}-${n}`,
+        });
+        await store.recordReview({ articleId: a.articleId, verdict: "approve", authority: "human" });
+        n += 1;
+      }
+    }
+    const fake = fakePythonTrainer({});
+    const setActive = async (version) => ({ version });
+    await assert.rejects(
+      executeFullRun({
+        registry,
+        options: { paths: { snapshots: tmp(), models: tmp(), plans: tmp(), evaluation: tmp() } },
+        deps: {
+          store,
+          trainer: fake.trainer,
+          evaluateLoss: fake.evaluateLoss,
+          setActive,
+          evalSeed: async () => [
+            { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+            { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+          ],
+        },
+      }),
+      (err) => err?.code === "INSUFFICIENT_SUBJECT_BALANCE" && err.missingSubjects?.includes("history"),
+    );
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("subject-balanced selection refuses a short subject mix before creating a run", async () => {
   await withConfig({
     ...baseConfig,

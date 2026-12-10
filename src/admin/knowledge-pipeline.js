@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { config as defaultConfig } from "../config.js";
-import { collectRowsFromArticles, trimReplayToFreshTarget } from "../dataset/snapshot.js";
+import { collectRowsFromArticles, trimReplayToFreshTarget, summarizeSubjectBalance, summarizeSubjectDistribution } from "../dataset/snapshot.js";
 import { loadActiveValidationBank } from "../dataset/validation-bank.js";
 import { applyDiversityCaps } from "../dataset/diversity.js";
 import { measureDocuments } from "../training/tokenizer-measurement.js";
@@ -379,6 +379,12 @@ export async function buildKnowledgePipeline({
     ? Number(packed.trainBlockCount) : null;
   const freshPublisherIds = [...new Set(freshRows.map((row) => row.publisherId).filter(Boolean))].sort();
   const freshSubjectIds = [...new Set(freshRows.map((row) => row.domain).filter(Boolean))].sort();
+  const subjectBalance = config.trainSubjectBalanceEnabled
+    ? summarizeSubjectBalance(collected.stats?.subjectBalance, freshRows)
+    : null;
+  const freshSubjectDistribution = config.trainSubjectBalanceEnabled
+    ? summarizeSubjectDistribution(freshRows)
+    : null;
   const tokenFor = (row) => measured.authoritative ? Number(row.measuredTokens ?? 0) : Math.ceil(String(row.text ?? "").length / 4);
   let freshTokens = packedFreshTokens ?? freshRows.reduce((n, row) => n + tokenFor(row), 0);
   let replayTokens = packedReplayTokens ?? replayRows.reduce((n, row) => n + tokenFor(row), 0);
@@ -479,7 +485,6 @@ export async function buildKnowledgePipeline({
     }
   }
   const trainingStepsReady = trainMinSteps <= 0 || Boolean(trainingBudget?.meetsMinimum);
-  const subjectBalance = collected.stats?.subjectBalance ?? null;
   const subjectBalanceReady = !config.trainSubjectBalanceEnabled ||
     config.trainSubjectBalanceStrict !== true ||
     (subjectBalance?.missingDocuments ?? 0) === 0;
@@ -624,7 +629,7 @@ export async function buildKnowledgePipeline({
       freshSubjects: freshSubjectIds.length,
       freshSubjectIds,
       subjectBalance,
-      freshSubjectDistribution: collected.stats?.freshSubjectDistribution ?? null,
+      freshSubjectDistribution,
       selectorFreshArticles: selectorFreshArticleIds.length,
       selectorFreshTokens,
       selectorFreshArticleIds,
