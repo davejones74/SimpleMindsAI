@@ -1112,7 +1112,6 @@ export async function executeFullRun({
     }
 
     // ---- tokenizer-authoritative validation capacity ----
-    // ---- tokenizer-authoritative validation capacity ----
     // The partition target is only an estimate. Measure the actual holdout with
     // the student tokenizer and, when it cannot form the requested blocks,
     // expand the prospective validation cohort before any run is created. If
@@ -1227,6 +1226,29 @@ export async function executeFullRun({
           err.validationShortfall = requestedBlocks - actualBlocks;
           throw err;
         }
+      }
+    }
+
+    // Final subject-mix check after ALL fresh-row mutations, including
+    // tokenizer-driven validation expansion. This is the last point before the
+    // curriculum/run is created.
+    if (config.trainSubjectBalanceEnabled && corpusStats?.subjectBalance) {
+      const finalFreshIds = new Set(freshArticleIds);
+      const finalFreshRows = snapshot.rows.filter((row) => finalFreshIds.has(row.articleId) && row.corpusRole !== "validation");
+      const actualBalance = summarizeSubjectBalance(corpusStats.subjectBalance, finalFreshRows);
+      corpusStats = {
+        ...corpusStats,
+        subjectBalance: actualBalance,
+        freshSubjectDistribution: summarizeSubjectDistribution(finalFreshRows),
+      };
+      if (config.trainSubjectBalanceStrict && actualBalance?.missingDocuments > 0) {
+        const err = new Error(
+          `subject-balanced selection has insufficient eligible material after validation partitioning for: ${(actualBalance.missingSubjects ?? []).join(", ")}`,
+        );
+        err.code = "INSUFFICIENT_SUBJECT_BALANCE";
+        err.missingSubjects = actualBalance.missingSubjects ?? [];
+        err.subjectBalance = actualBalance;
+        throw err;
       }
     }
 
