@@ -66,6 +66,7 @@ test("subject-balanced fresh selection respects quotas without duplication", () 
   assert.equal(recomputed.subjects.history.selectedDocuments, 1);
   assert.equal(recomputed.subjects.history.missingDocuments, 6, "post-selection filters must update balance evidence");
   assert.ok(recomputed.missingDocuments > 0);
+  assert.equal("articles" in recomputed, false, "recomputed evidence must not carry stale selector rows");
 
   const short = selectSubjectBalancedGroups(groups.filter((g) => g.bucket !== "arts"), { targetDocuments: 40, mix, limit: 100, strict: true });
   assert.equal(short.subjects.arts.selectedDocuments, 0);

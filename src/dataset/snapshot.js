@@ -292,8 +292,11 @@ export function summarizeSubjectBalance(balance, articles) {
   }
   const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
   const selectedTokens = articles.reduce((n, a) => n + estimateTokenCount(a.text), 0);
+  // Do not spread the selector's article objects into persisted readiness/run
+  // evidence: they are stale after final filters and would bloat every response.
+  const { articles: _selectorArticles, subjects: _selectorSubjects, ...balanceMeta } = balance;
   return {
-    ...balance,
+    ...balanceMeta,
     subjects,
     selectedDocuments: articles.length,
     selectedTokens,
