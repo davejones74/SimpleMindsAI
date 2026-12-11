@@ -429,6 +429,9 @@ export const config = {
   // subject that is short rather than letting another subject fill its share.
   trainSubjectBalanceEnabled: bool("TRAIN_SUBJECT_BALANCE_ENABLED", false),
   trainSubjectBalanceTargetDocuments: num("TRAIN_SUBJECT_BALANCE_TARGET_DOCUMENTS", 40),
+  // Advisory target mass used only to prefer source groups near the intended
+  // tokens-per-document density. The hard floor remains TRAIN_MIN_FRESH_TOKENS.
+  trainSubjectBalanceTargetTokens: num("TRAIN_SUBJECT_BALANCE_TARGET_TOKENS", 16000),
   trainSubjectBalanceMix: env(
     "TRAIN_SUBJECT_BALANCE_MIX",
     "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5",

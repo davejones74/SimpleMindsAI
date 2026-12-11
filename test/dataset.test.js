@@ -7,7 +7,7 @@ import path from "node:path";
 import { config } from "../src/config.js";
 import { RegistryStore } from "../src/storage/registry-store.js";
 import { ArticleStore } from "../src/storage/article-store.js";
-import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible, parseSubjectMix, trainingSubject, selectSubjectBalancedGroups, summarizeSubjectBalance } from "../src/dataset/snapshot.js";
+import { buildSnapshot, collectRowsFromArticles, snapshotRowReader, rowForArticle, reuseEligible, parseSubjectMix, trainingSubject, selectSubjectBalancedGroups, summarizeSubjectBalance, topUpBalancedFresh } from "../src/dataset/snapshot.js";
 import { loadEvaluationSet, makeEvalGuard, pairHash, evalText } from "../src/dataset/evaluation-set.js";
 import { contentHash } from "../src/domain/article.js";
 import { corpusRowForArticle } from "../src/dataset/corpus-text.js";
@@ -85,6 +85,101 @@ test("subject-balanced fresh selection respects quotas without duplication", () 
   assert.equal(capped.subjects.general.selectedDocuments, 14, "document quotas cap the dominant subject");
   assert.equal(capped.selectedTokens, 14 * 5000);
   assert.ok(capped.missingDocuments > 0, "underfill is reported when whole groups cannot satisfy other subjects");
+});
+
+const balanceFor = (targets) => ({
+  targetDocuments: 40,
+  targetTokens: 16000,
+  subjects: Object.fromEntries(["general", "history", "science", "technology", "society", "arts"].map((s) => [s, { targetDocuments: targets[s] ?? 0 }])),
+});
+const supplyArticle = (id, domain, tokens = 100) => ({
+  articleId: id,
+  text: "x".repeat(tokens * 4),
+  domain,
+  sourceUrl: `https://example.test/${id}`,
+  fetchedContentHash: `hash-${id}`,
+});
+const supplyGroup = (bucket, id, count = 1, tokens = 100, extra = {}) => {
+  const articles = Array.from({ length: count }, (_, i) => supplyArticle(`${id}_${i}`, bucket, tokens));
+  return { bucket, articles, tokens: count * tokens, order: Number(id.replace(/\D/g, "")) || 0, ...extra };
+};
+
+test("balanced selector top-up refills general and technology under hard caps", () => {
+  const generalRows = Array.from({ length: 9 }, (_, i) => rowForArticle(supplyArticle(`g${i}`, "general")));
+  const generalCandidates = Array.from({ length: 8 }, (_, i) => supplyGroup("general", `gc${i}`));
+  const general = topUpBalancedFresh({
+    trainingRows: generalRows,
+    freshRows: generalRows,
+    candidateGroups: generalCandidates,
+    balance: balanceFor({ general: 14 }),
+    limit: 40,
+    caps: { maxSourceTokenShare: 0.5, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 },
+  });
+  assert.equal(general.addedDocuments, 5);
+  assert.equal(general.addedRows.length, 5);
+
+  const techRows = Array.from({ length: 7 }, (_, i) => rowForArticle(supplyArticle(`t${i}`, "technology")));
+  const tech = topUpBalancedFresh({
+    trainingRows: techRows,
+    freshRows: techRows,
+    candidateGroups: [supplyGroup("technology", "tc0")],
+    balance: balanceFor({ technology: 8 }),
+    limit: 40,
+    caps: { maxSourceTokenShare: 0.5, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 },
+  });
+  assert.equal(tech.addedDocuments, 1);
+});
+
+test("balanced selector top-up tries the next same-subject candidate after a cap rejection", () => {
+  const current = Array.from({ length: 9 }, (_, i) => rowForArticle(supplyArticle(`g${i}`, "general", 100)));
+  const large = supplyGroup("general", "large1", 1, 5000);
+  const small = supplyGroup("general", "small2", 1, 100);
+  const out = topUpBalancedFresh({
+    trainingRows: current,
+    freshRows: current,
+    candidateGroups: [large, small],
+    balance: { ...balanceFor({ general: 10 }), targetTokens: 200000 },
+    limit: 40,
+    caps: { maxSourceTokenShare: 0.1, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 },
+  });
+  assert.equal(out.addedDocuments, 1);
+  assert.equal(out.capRejectedBySubject.general["source-cap"], 1);
+  assert.deepEqual(out.addedRows.map((r) => r.articleId), ["small2_0"]);
+});
+
+test("balanced selector top-up does not cross subjects or use replay-only relief", () => {
+  const current = [rowForArticle(supplyArticle("h0", "history"))];
+  const wrong = supplyGroup("general", "wrong1");
+  const replay = supplyGroup("history", "replay1", 1, 100, { relief: true });
+  const out = topUpBalancedFresh({
+    trainingRows: current,
+    freshRows: current,
+    candidateGroups: [wrong, replay],
+    balance: balanceFor({ history: 2 }),
+    limit: 40,
+    caps: { maxSourceTokenShare: 0.5, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 },
+  });
+  assert.equal(out.addedDocuments, 0);
+  assert.equal(out.addedRows.length, 0);
+});
+
+test("balanced selector top-up is deterministic and does not mutate candidate articles", () => {
+  const current = [rowForArticle(supplyArticle("g0", "general"))];
+  const groups = [supplyGroup("general", "gc1"), supplyGroup("general", "gc2")];
+  const before = JSON.stringify(groups);
+  const args = { trainingRows: current, freshRows: current, candidateGroups: groups, balance: balanceFor({ general: 3 }), limit: 40, caps: { maxSourceTokenShare: 0.5, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 } };
+  const one = topUpBalancedFresh(args);
+  const two = topUpBalancedFresh(args);
+  assert.deepEqual(one.addedRows.map((r) => r.articleId), two.addedRows.map((r) => r.articleId));
+  assert.equal(JSON.stringify(groups), before);
+});
+
+test("history remains under target when only six eligible candidates exist", () => {
+  const rows = Array.from({ length: 6 }, (_, i) => rowForArticle(supplyArticle(`h${i}`, "history")));
+  const balance = balanceFor({ history: 7 });
+  const summary = summarizeSubjectBalance(balance, rows);
+  assert.equal(summary.subjects.history.selectedDocuments, 6);
+  assert.equal(summary.subjects.history.missingDocuments, 1);
 });
 
 test("rowForArticle carries sourceâ†’curated provenance only when recorded", () => {

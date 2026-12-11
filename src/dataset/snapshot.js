@@ -185,11 +185,13 @@ export function parseSubjectMix(text = DEFAULT_SUBJECT_MIX_TEXT) {
  */
 export function selectSubjectBalancedGroups(groups, {
   targetDocuments = 40,
+  targetTokens = 16000,
   mix = parseSubjectMix(),
   limit = Number.POSITIVE_INFINITY,
   strict = true,
 } = {}) {
   const targetDocs = Math.max(0, Number(targetDocuments) || 0);
+  const desiredDensity = targetDocs > 0 ? Math.max(1, Number(targetTokens) || 0) / targetDocs : 0;
   const buckets = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, []]));
   for (const group of groups) {
     const bucket = TRAINING_SUBJECTS.includes(group.bucket) ? group.bucket : "general";
@@ -204,7 +206,12 @@ export function selectSubjectBalancedGroups(groups, {
     const ordered = [...buckets[bucket]].sort((a, b) => {
       const ap = a.priority ? 0 : 1;
       const bp = b.priority ? 0 : 1;
-      return ap - bp || (a.order ?? 0) - (b.order ?? 0);
+      // Prefer whole groups whose tokens-per-document density is near the
+      // intended batch density. This avoids both tiny, mass-starved batches and
+      // oversized groups that cannot fit the hard source/publisher caps.
+      const ad = Math.abs((a.tokens ?? 0) / Math.max(1, a.articles.length) - desiredDensity);
+      const bd = Math.abs((b.tokens ?? 0) / Math.max(1, b.articles.length) - desiredDensity);
+      return ap - bp || ad - bd || (a.tokens ?? 0) - (b.tokens ?? 0) || (a.order ?? 0) - (b.order ?? 0);
     });
     let tokens = 0;
     let documents = 0;
@@ -254,18 +261,112 @@ export function selectSubjectBalancedGroups(groups, {
   const articles = orderedSelected.flatMap((g) => g.articles).slice(0, limit);
   const actualTokens = orderedSelected.reduce((n, g) => n + g.tokens, 0);
   const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
-  return {
+  const result = {
     articles,
     subjects,
     targetDocuments: targetDocs,
+    targetTokens: Math.max(0, Number(targetTokens) || 0),
     selectedDocuments: articles.length,
     selectedTokens: actualTokens,
     shortfallDocuments: missingDocuments,
     missingDocuments,
     missingSubjects: Object.entries(subjects).filter(([, s]) => s.missingDocuments > 0).map(([name]) => name),
-    uncoveredSubjects: Object.entries(subjects).filter(([, s]) => s.selectedDocuments === 0).map(([name]) => name),
+    uncoveredSubjects: Object.entries(subjects)
+      .filter(([, s]) => s.targetDocuments > 0 && s.selectedDocuments === 0)
+      .map(([name]) => name),
+  };
+  Object.defineProperty(result, "internal", {
+    enumerable: false,
+    value: {
+      selectedGroups: orderedSelected,
+      remainingGroups: groups
+        .filter((g) => !selected.includes(g))
+        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
+    },
+  });
+  return result;
+}
+
+/**
+ * Replace cap-removed fresh rows from the SAME subject without consuming,
+ * mutating, or reclassifying source material. Caps remain hard limits; a group
+ * that cannot fit is skipped and the next eligible same-subject group is tried.
+ */
+export function topUpBalancedFresh({
+  trainingRows = [],
+  freshRows = [],
+  candidateGroups = [],
+  balance = null,
+  limit = Number.POSITIVE_INFINITY,
+  caps = {},
+} = {}) {
+  if (!balance) return { addedRows: [], addedDocuments: 0, addedTokens: 0, capRejectedBySubject: {} };
+  const selectedIds = new Set([...trainingRows, ...freshRows].map((r) => r.articleId));
+  const freshCounts = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
+  for (const row of freshRows) freshCounts[trainingSubject(row.domain)] += 1;
+  let currentTrainingRows = [...trainingRows];
+  const capRejectedBySubject = {};
+  const addedRows = [];
+  const reject = (subject, reason) => {
+    const bucket = capRejectedBySubject[subject] ?? (capRejectedBySubject[subject] = {});
+    bucket[reason] = (bucket[reason] ?? 0) + 1;
+  };
+  const capOptions = {
+    maxFallbackTokenShare: caps.maxFallbackTokenShare ?? 0,
+    maxSourceTokenShare: caps.maxSourceTokenShare ?? 0,
+    maxPublisherTokenShare: caps.maxPublisherTokenShare ?? 0,
+    maxUnitsPerSource: caps.maxUnitsPerSource ?? 0,
+  };
+  for (const subject of TRAINING_SUBJECTS) {
+    const target = Number(balance.subjects?.[subject]?.targetDocuments ?? 0);
+    if (target <= 0 || freshCounts[subject] >= target) continue;
+    const desiredDensity = Number(balance.targetDocuments) > 0
+      ? Math.max(1, Number(balance.targetTokens) || 0) / Number(balance.targetDocuments)
+      : 0;
+    const candidates = candidateGroups
+      .filter((g) => g.bucket === subject && g.relief !== true)
+      .sort((a, b) => {
+        const ap = a.priority ? 0 : 1;
+        const bp = b.priority ? 0 : 1;
+        const ad = Math.abs((a.tokens ?? 0) / Math.max(1, a.articles.length) - desiredDensity);
+        const bd = Math.abs((b.tokens ?? 0) / Math.max(1, b.articles.length) - desiredDensity);
+        return ap - bp || ad - bd || (a.tokens ?? 0) - (b.tokens ?? 0) || (a.order ?? 0) - (b.order ?? 0);
+      });
+    for (const group of candidates) {
+      if (freshCounts[subject] >= target) break;
+      const remaining = target - freshCounts[subject];
+      if (group.articles.length > remaining) continue;
+      if (currentTrainingRows.length + group.articles.length > limit) continue;
+      const rows = group.articles.map((a) => rowForArticle(a));
+      if (rows.some((r) => selectedIds.has(r.articleId))) continue;
+      const trial = applyDiversityCaps([...currentTrainingRows, ...rows], capOptions);
+      const kept = new Set(trial.kept.map((row) => row.articleId));
+      const lostExisting = currentTrainingRows.some((row) => !kept.has(row.articleId));
+      const lostGroup = rows.some((row) => !kept.has(row.articleId));
+      if (lostExisting || lostGroup) {
+        const reason = trial.removedByReason?.["source-cap"] ? "source-cap"
+          : trial.removedByReason?.["publisher-cap"] ? "publisher-cap"
+            : trial.removedByReason?.["source-unit-cap"] ? "source-unit-cap"
+              : "cap";
+        reject(subject, reason);
+        continue;
+      }
+      for (const row of rows) {
+        addedRows.push(row);
+        selectedIds.add(row.articleId);
+        currentTrainingRows.push(row);
+      }
+      freshCounts[subject] += rows.length;
+    }
+  }
+  return {
+    addedRows,
+    addedDocuments: addedRows.length,
+    addedTokens: addedRows.reduce((n, r) => n + estimateTokenCount(r.text), 0),
+    capRejectedBySubject,
   };
 }
+
 
 /** Recompute balance evidence from the FINAL fresh rows (after caps and
  * validation-bank removal), so the manifest cannot certify a stale mix. */
@@ -292,8 +393,6 @@ export function summarizeSubjectBalance(balance, articles) {
   }
   const missingDocuments = Object.values(subjects).reduce((n, s) => n + s.missingDocuments, 0);
   const selectedTokens = articles.reduce((n, a) => n + estimateTokenCount(a.text), 0);
-  // Do not spread the selector's article objects into persisted readiness/run
-  // evidence: they are stale after final filters and would bloat every response.
   const { articles: _selectorArticles, subjects: _selectorSubjects, ...balanceMeta } = balance;
   return {
     ...balanceMeta,
@@ -573,7 +672,7 @@ export function collectRowsFromArticles(
     });
   }
   let rows = [];
-  const freshArticleIds = [];
+  let freshArticleIds = [];
   let replayPoolSize = 0;
   let replayZeroReason = null;
   let replayCapRemoved = 0;
@@ -735,6 +834,7 @@ export function collectRowsFromArticles(
     if (config.trainSubjectBalanceEnabled) {
       subjectBalance = selectSubjectBalancedGroups(balancedGroups, {
         targetDocuments: config.trainSubjectBalanceTargetDocuments,
+        targetTokens: config.trainSubjectBalanceTargetTokens,
         mix: parseSubjectMix(config.trainSubjectBalanceMix),
         limit: target,
         strict: config.trainSubjectBalanceStrict !== false,
@@ -876,6 +976,59 @@ export function collectRowsFromArticles(
     replayCapRemoved = replayBeforeCap - replayRows.length;
     fresh = freshArticleIds.length;
     retained = rows.filter((row) => row.corpusRole !== "train").length;
+  }
+
+  // Same-subject top-up after caps. The selector's original quota may have lost
+  // rows to source/publisher/unit caps. Re-fill ONLY from unselected, normal
+  // qualifying groups in the same subject, preserving every cap as a hard limit.
+  if (config.trainSubjectBalanceEnabled && subjectBalance?.internal) {
+    const currentTrainingRows = rows.filter((row) => row.corpusRole !== "validation");
+    const selectedFreshIds = new Set(freshArticleIds);
+    const currentFreshRows = currentTrainingRows.filter((row) => selectedFreshIds.has(row.articleId));
+    const topUp = topUpBalancedFresh({
+      trainingRows: currentTrainingRows,
+      freshRows: currentFreshRows,
+      candidateGroups: subjectBalance.internal.remainingGroups ?? [],
+      balance: subjectBalance,
+      limit,
+      caps: {
+        maxFallbackTokenShare: config.trainCorpusMaxFallbackTokenShare,
+        maxSourceTokenShare: config.trainMaxSourceTokenShare,
+        maxPublisherTokenShare: config.trainMaxPublisherTokenShare,
+        maxUnitsPerSource: config.curatorMaxUnitsPerSource,
+      },
+    });
+    if (topUp.addedRows.length) {
+      const addedIds = new Set(topUp.addedRows.map((row) => row.articleId));
+      rows = [...rows, ...topUp.addedRows];
+      for (const id of addedIds) if (!freshArticleIds.includes(id)) freshArticleIds.push(id);
+      fresh = freshArticleIds.length;
+      // Reapply the same caps as a final hard check; compliant top-up should be
+      // a no-op here. If not, remove the offending rows and report it.
+      const recapped = applyDiversityCaps(rows.filter((row) => row.corpusRole !== "validation"), {
+        maxFallbackTokenShare: config.trainCorpusMaxFallbackTokenShare,
+        maxSourceTokenShare: config.trainMaxSourceTokenShare,
+        maxPublisherTokenShare: config.trainMaxPublisherTokenShare,
+        maxUnitsPerSource: config.curatorMaxUnitsPerSource,
+      });
+      if (recapped.removed.length) {
+        const kept = new Set(recapped.kept.map((row) => row.articleId));
+        const removed = new Set(recapped.removed.map((row) => row.articleId));
+        rows = rows.filter((row) => row.corpusRole === "validation" || kept.has(row.articleId));
+        freshArticleIds = freshArticleIds.filter((id) => !removed.has(id));
+        fresh = freshArticleIds.length;
+        topUp.capRejectedBySubject.afterTopUp = {
+          sourceCap: (topUp.capRejectedBySubject.afterTopUp?.sourceCap ?? 0) + (recapped.removedByReason?.["source-cap"] ?? 0),
+          publisherCap: (topUp.capRejectedBySubject.afterTopUp?.publisherCap ?? 0) + (recapped.removedByReason?.["publisher-cap"] ?? 0),
+          sourceUnitCap: (topUp.capRejectedBySubject.afterTopUp?.sourceUnitCap ?? 0) + (recapped.removedByReason?.["source-unit-cap"] ?? 0),
+        };
+      }
+    }
+    subjectBalance.topUp = {
+      addedDocuments: topUp.addedDocuments,
+      addedTokens: topUp.addedTokens,
+      capRejectedBySubject: topUp.capRejectedBySubject,
+    };
   }
 
   const finalFreshIdSet = new Set(freshArticleIds);
