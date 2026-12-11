@@ -304,6 +304,8 @@ export function topUpBalancedFresh({
   const selectedIds = new Set([...trainingRows, ...freshRows].map((r) => r.articleId));
   const freshCounts = Object.fromEntries(TRAINING_SUBJECTS.map((s) => [s, 0]));
   for (const row of freshRows) freshCounts[trainingSubject(row.domain)] += 1;
+  const targetDocuments = Math.max(0, Number(balance.targetDocuments) || 0);
+  let freshDocumentCount = freshRows.length;
   let currentTrainingRows = [...trainingRows];
   const capRejectedBySubject = {};
   const addedRows = [];
@@ -336,6 +338,7 @@ export function topUpBalancedFresh({
       if (freshCounts[subject] >= target) break;
       const remaining = target - freshCounts[subject];
       if (group.articles.length > remaining) continue;
+      if (targetDocuments > 0 && freshDocumentCount + group.articles.length > targetDocuments) continue;
       if (currentTrainingRows.length + group.articles.length > limit) continue;
       const rows = group.articles.map((a) => rowForArticle(a));
       if (rows.some((r) => selectedIds.has(r.articleId))) continue;
@@ -357,6 +360,7 @@ export function topUpBalancedFresh({
         currentTrainingRows.push(row);
       }
       freshCounts[subject] += rows.length;
+      freshDocumentCount += rows.length;
     }
   }
   return {
@@ -981,7 +985,7 @@ export function collectRowsFromArticles(
   // Same-subject top-up after caps. The selector's original quota may have lost
   // rows to source/publisher/unit caps. Re-fill ONLY from unselected, normal
   // qualifying groups in the same subject, preserving every cap as a hard limit.
-  if (config.trainSubjectBalanceEnabled && subjectBalance?.internal) {
+  if (config.trainSubjectBalanceEnabled && subjectBalance?.internal && !strictFreshOnly) {
     const currentTrainingRows = rows.filter((row) => row.corpusRole !== "validation");
     const selectedFreshIds = new Set(freshArticleIds);
     const currentFreshRows = currentTrainingRows.filter((row) => selectedFreshIds.has(row.articleId));
@@ -1025,6 +1029,7 @@ export function collectRowsFromArticles(
       }
     }
     subjectBalance.topUp = {
+      phase: "pre-validation-character-estimate-caps",
       addedDocuments: topUp.addedDocuments,
       addedTokens: topUp.addedTokens,
       capRejectedBySubject: topUp.capRejectedBySubject,

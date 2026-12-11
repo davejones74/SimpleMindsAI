@@ -147,6 +147,39 @@ test("balanced selector top-up tries the next same-subject candidate after a cap
   assert.deepEqual(out.addedRows.map((r) => r.articleId), ["small2_0"]);
 });
 
+test("balanced selector top-up enforces publisher and source-unit caps with replacement", () => {
+  const current = Array.from({ length: 9 }, (_, i) => {
+    const row = rowForArticle(supplyArticle(`p${i}`, "general", 100));
+    return { ...row, publisherId: i === 0 ? "common.example" : `publisher${i}.example` };
+  });
+  const candidate = (id, extra = {}) => {
+    const article = { ...supplyArticle(id, "general", 100), sourceUrl: `https://common.example/${id}` };
+    return { bucket: "general", articles: [article], tokens: 100, order: Number(id.replace(/\D/g, "")) || 0, ...extra };
+  };
+  const out = topUpBalancedFresh({
+    trainingRows: current,
+    freshRows: current,
+    candidateGroups: [candidate("pub1"), candidate("unit2"), candidate("free3", { articles: [{ ...supplyArticle("free3", "general", 100), sourceUrl: "https://other.example/free3" }] })],
+    balance: balanceFor({ general: 10 }),
+    limit: 40,
+    caps: { maxSourceTokenShare: 0, maxPublisherTokenShare: 0.1, maxUnitsPerSource: 10 },
+  });
+  assert.equal(out.addedDocuments, 1);
+  assert.equal(out.capRejectedBySubject.general["publisher-cap"], 2);
+  const sharedSource = { ...supplyArticle("u1", "general"), sourceUrl: "https://shared.example/u1", fetchedContentHash: "shared-source" };
+  const sameSource = { ...supplyArticle("u1b", "general"), sourceUrl: "https://shared.example/u1b", fetchedContentHash: "shared-source" };
+  const unit = topUpBalancedFresh({
+    trainingRows: current,
+    freshRows: current,
+    candidateGroups: [{ bucket: "general", articles: [sharedSource, sameSource], tokens: 200, order: 1 }],
+    balance: balanceFor({ general: 11 }),
+    limit: 40,
+    caps: { maxSourceTokenShare: 0, maxPublisherTokenShare: 0, maxUnitsPerSource: 1 },
+  });
+  assert.equal(unit.addedDocuments, 0);
+  assert.equal(unit.capRejectedBySubject.general["source-unit-cap"], 1);
+});
+
 test("balanced selector top-up does not cross subjects or use replay-only relief", () => {
   const current = [rowForArticle(supplyArticle("h0", "history"))];
   const wrong = supplyGroup("general", "wrong1");
@@ -180,6 +213,16 @@ test("history remains under target when only six eligible candidates exist", () 
   const summary = summarizeSubjectBalance(balance, rows);
   assert.equal(summary.subjects.history.selectedDocuments, 6);
   assert.equal(summary.subjects.history.missingDocuments, 1);
+  const out = topUpBalancedFresh({
+    trainingRows: rows,
+    freshRows: rows,
+    candidateGroups: [],
+    balance,
+    limit: 40,
+    caps: { maxSourceTokenShare: 0.5, maxPublisherTokenShare: 0, maxUnitsPerSource: 10 },
+  });
+  assert.equal(out.addedDocuments, 0);
+  assert.equal(summarizeSubjectBalance(balance, [...rows, ...out.addedRows]).subjects.history.missingDocuments, 1);
 });
 
 test("rowForArticle carries sourceâ†’curated provenance only when recorded", () => {
