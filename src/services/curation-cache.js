@@ -9,7 +9,7 @@ import path from "node:path";
  * identity, chunk boundaries, teacher and curation configuration that produced
  * it. The key is a content hash; no fuzzy or timestamp-only reuse is allowed.
  */
-export const CURATION_CACHE_VERSION = "curation-chunk-cache-v1";
+export const CURATION_CACHE_VERSION = "curation-chunk-cache-v2";
 
 const sha256 = (value) => createHash("sha256").update(String(value ?? ""), "utf8").digest("hex");
 

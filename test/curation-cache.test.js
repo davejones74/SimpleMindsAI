@@ -34,5 +34,5 @@ test("curation cache reuses only the exact source, chunk and config identity", a
   assert.notEqual(curationCacheKey({ ...base, chunkMaxChars: 13000 }), key);
   assert.notEqual(curationCacheKey({ ...base, teacherModel: "other" }), key);
   assert.equal(key.length, 64);
-  assert.equal(CURATION_CACHE_VERSION, "curation-chunk-cache-v1");
+  assert.equal(CURATION_CACHE_VERSION, "curation-chunk-cache-v2");
 });
