@@ -249,6 +249,25 @@ export class Frontier {
     return true;
   }
 
+  /**
+   * Promote an existing QUEUED broad record to focus without duplicating it.
+   * Used only for approved one-hop operator-seed focus propagation. Terminal
+   * records are never revived; an already-focused record is left untouched so
+   * its original operator/mission audit remains authoritative.
+   */
+  async promoteQueuedFocus(url, { focusClass = "focus", audit = null } = {}) {
+    if (!this.initialized) await this.init();
+    const canonical = canonicalURL(url);
+    if (!canonical) return false;
+    const record = this.state.get(canonical);
+    if (!record || record.state !== URL_STATE.QUEUED) return false;
+    if (record.focusClass === "focus") return false;
+    record.focusClass = focusClass;
+    record.focusAudit = audit ?? null;
+    await this.#appendDelta([record]);
+    return true;
+  }
+
   /** True when the URL is already tracked in the frontier (any state). */
   has(url) {
     const canonical = canonicalURL(url);

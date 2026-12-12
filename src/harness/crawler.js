@@ -15,6 +15,24 @@ import { AcquisitionGateway } from "../gateway/acquisition-gateway.js";
 import { Frontier } from "../frontier.js";
 
 const ADMISSION_PATH_DISABLED = "ADMISSION_PATH_DISABLED";
+const OPERATOR_SEED_FOCUS_POLICY = "operator-seed-focus-v1";
+const OPERATOR_SEED_CHILD_FOCUS_POLICY = "operator-seed-focus-propagation-v1";
+
+function isOperatorSeedFocus(record) {
+  return record?.focusClass === "focus" && record?.focusAudit?.policyVersion === OPERATOR_SEED_FOCUS_POLICY;
+}
+
+function operatorSeedChildFocusAudit(parentUrl) {
+  return {
+    policyVersion: OPERATOR_SEED_CHILD_FOCUS_POLICY,
+    signals: ["operator-seed-child"],
+    negativeSignals: [],
+    strongSignals: 1,
+    weakSignals: 0,
+    threshold: 0.08,
+    parentUrl,
+  };
+}
 
 function admissionPathDisabled(name) {
   const err = new Error(
@@ -728,18 +746,25 @@ export async function runCrawlCycle(ctx = {}) {
           });
         }
 
+        const operatorFocus = isOperatorSeedFocus(record);
+        const propagationAudit = operatorFocus ? operatorSeedChildFocusAudit(record.url) : null;
         const enqueued = await frontier.enqueue(linkUrl, {
           depth: linkDepth,
           parent: record.url,
           seed: record.seed,
           discoveryProvenance: { type: "link_extraction", parentUrl: record.url, depth: urlDepth, trust: linkDecision.trust },
-          focusClass: focusDecision.kind === "focus" ? "focus" : "broad",
-          focusAudit: focusDecision.audit ?? null,
+          focusClass: focusDecision.kind === "focus" || operatorFocus ? "focus" : "broad",
+          focusAudit: focusDecision.kind === "focus" ? focusDecision.audit ?? null : propagationAudit,
         });
+        const propagatedFocus = !enqueued && operatorFocus
+          ? await frontier.promoteQueuedFocus(linkUrl, { focusClass: "focus", audit: propagationAudit })
+          : false;
         if (enqueued) {
           enqueuedThisPage++;
           summary.urlsEnqueued++;
           summary.discovered.push({ url: linkUrl, accepted: true, reason: linkDecision.reason });
+        } else if (propagatedFocus) {
+          summary.discovered.push({ url: linkUrl, accepted: true, reason: "operator-seed-focus-promoted" });
         }
       }
     }
