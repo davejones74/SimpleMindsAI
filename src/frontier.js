@@ -268,6 +268,152 @@ export class Frontier {
     return true;
   }
 
+  /**
+   * Backfill existing QUEUED broad records that are direct, demonstrable
+   * descendants of an operator-focus seed. This is intentionally separate from
+   * live link extraction: it repairs the forward-only gap for operator seeds
+   * fetched before focus propagation was deployed.
+   *
+   * Qualification is provenance-based only: a QUEUED broad record must have
+   * matching parent and link-extraction provenance pointing at a seed whose
+   * focus audit is operator-seed-focus-v1, the same seed identity, and exactly
+   * one level more depth. Missing or contradictory provenance fails closed.
+   * Direct children only; descendants of focused children are never promoted.
+   */
+  async backfillOperatorSeedFocus({
+    dryRun = true,
+    maxPerSeed = Number.POSITIVE_INFINITY,
+    at = null,
+    policyVersion = "operator-seed-focus-backfill-v1",
+  } = {}) {
+    if (!this.initialized) await this.init();
+    const now = at ?? new Date().toISOString();
+    const operatorSeeds = new Map();
+    for (const [canonical, record] of this.state.entries()) {
+      if (record.focusClass === "focus" && record.focusAudit?.policyVersion === "operator-seed-focus-v1") {
+        operatorSeeds.set(canonical, record);
+      }
+    }
+
+    const candidates = [];
+    for (const [canonical, record] of this.state.entries()) {
+      const directParent = canonicalURL(record.parent ?? "");
+      const provenanceParent = canonicalURL(record.discoveryProvenance?.parentUrl ?? "");
+      const seed = canonicalURL(record.seed ?? "");
+      if (!operatorSeeds.has(directParent) && !operatorSeeds.has(provenanceParent) && !operatorSeeds.has(seed)) continue;
+      candidates.push({ canonical, record, directParent, provenanceParent, seed });
+    }
+
+    const report = {
+      dryRun: Boolean(dryRun),
+      at: now,
+      policyVersion,
+      maxPerSeed: Number.isFinite(Number(maxPerSeed)) ? Number(maxPerSeed) : null,
+      operatorSeeds: [...operatorSeeds.values()].map((record) => ({
+        url: record.url,
+        state: record.state,
+        focusClass: record.focusClass,
+        focusAuditPolicy: record.focusAudit?.policyVersion ?? null,
+        depth: record.depth,
+      })),
+      totals: {
+        candidateRecords: candidates.length,
+        examined: 0,
+        qualifying: 0,
+        promoted: 0,
+        alreadyFocused: 0,
+        excluded: 0,
+        perSeedLimited: 0,
+      },
+      byPublisher: {},
+      byProvenance: {},
+      bySeed: {},
+      exclusions: {},
+      records: [],
+    };
+
+    const seenPerSeed = new Map();
+    for (const { record, directParent, provenanceParent, seed } of candidates) {
+      if (record.focusClass === "focus" && directParent && directParent === provenanceParent && seed === directParent && operatorSeeds.has(directParent)) {
+        seenPerSeed.set(directParent, (seenPerSeed.get(directParent) ?? 0) + 1);
+      }
+    }
+    const bump = (obj, key) => { obj[key] = (obj[key] ?? 0) + 1; };
+    for (const candidate of candidates) {
+      const { record, directParent, provenanceParent, seed } = candidate;
+      const parent = operatorSeeds.get(directParent) ?? operatorSeeds.get(provenanceParent) ?? operatorSeeds.get(seed);
+      const publisher = publisherIdentity(record.url)?.publisherDomain ?? publisherIdentity(record.url)?.host ?? "unknown";
+      const provenanceType = record.discoveryProvenance?.type ?? "missing";
+      const base = {
+        url: record.url,
+        state: record.state,
+        focusClass: record.focusClass ?? null,
+        depth: record.depth,
+        parent: record.parent ?? null,
+        seed: record.seed ?? null,
+        publisher,
+        provenanceType,
+      };
+      const exclude = (reason) => {
+        report.totals.excluded += 1;
+        bump(report.exclusions, reason);
+        report.records.push({ ...base, action: "excluded", reason });
+      };
+
+      if (record.focusClass === "focus") {
+        report.totals.alreadyFocused += 1;
+        report.records.push({ ...base, action: "already-focused", reason: "already-focus" });
+        continue;
+      }
+      report.totals.examined += 1;
+      if (record.state !== URL_STATE.QUEUED) { exclude(`state:${record.state}`); continue; }
+      if (record.focusClass !== "broad") { exclude("not-broad"); continue; }
+      if (!directParent || !provenanceParent) { exclude("missing-parent-or-provenance"); continue; }
+      if (directParent !== provenanceParent) { exclude("ambiguous-parent"); continue; }
+      if (!parent) { exclude("parent-not-operator-focus"); continue; }
+      if (record.discoveryProvenance?.type !== "link_extraction") { exclude("not-link-extraction"); continue; }
+      if (seed !== directParent) { exclude("seed-mismatch"); continue; }
+      if (Number(record.depth) !== Number(parent.depth) + 1) { exclude("depth-mismatch"); continue; }
+      const seen = seenPerSeed.get(directParent) ?? 0;
+      if (seen >= maxPerSeed) {
+        report.totals.perSeedLimited += 1;
+        bump(report.exclusions, "per-seed-limit");
+        report.records.push({ ...base, action: "excluded", reason: "per-seed-limit" });
+        continue;
+      }
+      seenPerSeed.set(directParent, seen + 1);
+      report.totals.qualifying += 1;
+      bump(report.byPublisher, publisher);
+      bump(report.byProvenance, provenanceType);
+      bump(report.bySeed, parent.url);
+      const audit = {
+        policyVersion,
+        signals: ["operator-seed-backfill"],
+        negativeSignals: [],
+        strongSignals: 1,
+        weakSignals: 0,
+        threshold: 0.08,
+        parentUrl: parent.url,
+        seedUrl: parent.url,
+        backfilledAt: now,
+      };
+      if (!dryRun) {
+        const promoted = await this.promoteQueuedFocus(record.url, { focusClass: "focus", audit });
+        if (promoted) report.totals.promoted += 1;
+      }
+      report.records.push({
+        ...base,
+        action: dryRun ? "would-promote" : "promoted",
+        reason: "direct-operator-seed-child",
+        audit,
+      });
+    }
+    if (!dryRun) {
+      report.totals.qualifying = report.totals.promoted;
+    }
+    return report;
+  }
+
   /** True when the URL is already tracked in the frontier (any state). */
   has(url) {
     const canonical = canonicalURL(url);
