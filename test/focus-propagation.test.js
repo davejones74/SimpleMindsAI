@@ -42,6 +42,7 @@ before(async () => {
     if (p === "/promote-child") return page([]);
     if (p === "/reject-parent") return page(["/reject-child"]);
     if (p === "/reject-child") return page([]);
+    if (p === "/hub-parent") return page(["/hub-existing-1", "/hub-existing-2", "/hub-existing-3"]);
     if (p === "/broad-sibling") return page([]);
     res.writeHead(404, { "content-type": "text/plain" });
     res.end("nope");
@@ -138,6 +139,33 @@ test("rejected children are not revived or promoted by focus propagation", async
   const rejected = f.get(`${base}/reject-child`);
   assert.equal(rejected.state, "rejected");
   assert.equal(rejected.focusClass, null);
+});
+
+test("already-focused children keep their original audit", async () => {
+  const f = await freshFrontier();
+  const originalAudit = { policyVersion: "existing-policy", signals: ["existing"] };
+  await f.enqueue(`${base}/promote-parent`, { depth: 0, focusClass: "focus", focusAudit: seedAudit() });
+  await f.enqueue(`${base}/promote-child`, { depth: 0, focusClass: "focus", focusAudit: originalAudit });
+
+  await runCrawlCycle({ frontier: f, allowPrivate: true, maxDepth: 2 });
+
+  const child = f.get(`${base}/promote-child`);
+  assert.equal(child.focusClass, "focus");
+  assert.deepEqual(child.focusAudit, originalAudit);
+});
+
+test("focus promotion is bounded by maxLinksPerPage", async () => {
+  const f = await freshFrontier();
+  await f.enqueue(`${base}/hub-parent`, { depth: 0, focusClass: "focus", focusAudit: seedAudit() });
+  for (const n of [1, 2, 3]) {
+    await f.enqueue(`${base}/hub-existing-${n}`, { depth: 0, focusClass: "broad" });
+  }
+
+  await runCrawlCycle({ frontier: f, allowPrivate: true, maxDepth: 2, maxLinksPerPage: 2 });
+
+  assert.equal(f.get(`${base}/hub-existing-1`).focusClass, "focus");
+  assert.equal(f.get(`${base}/hub-existing-2`).focusClass, "focus");
+  assert.equal(f.get(`${base}/hub-existing-3`).focusClass, "broad");
 });
 
 test("broad publisher fairness is unchanged for non-focused work", async () => {

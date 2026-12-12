@@ -764,6 +764,7 @@ export async function runCrawlCycle(ctx = {}) {
           summary.urlsEnqueued++;
           summary.discovered.push({ url: linkUrl, accepted: true, reason: linkDecision.reason });
         } else if (propagatedFocus) {
+          enqueuedThisPage++;
           summary.discovered.push({ url: linkUrl, accepted: true, reason: "operator-seed-focus-promoted" });
         }
       }
