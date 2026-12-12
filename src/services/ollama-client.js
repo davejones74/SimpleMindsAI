@@ -145,7 +145,7 @@ export class OllamaClient {
             "  - Drop reference lists, bibliographies, citation lists, 'See also', 'External links', 'Further reading', and category lists.",
             "  - Drop dictionary entries, glossary entries, project/Village-pump discussions, and fragmentary sentences with missing context.",
             "  - If the input has no usable article prose, return [].",
-            "  - domain = one of: science, tech, history, general, fiction, howto.",
+            "  - domain = one of: science, tech, history, general, fiction, howto, arts.",
             ...(focus?.prompt ? [focus.prompt] : []),
           ].join("\n"),
         },
