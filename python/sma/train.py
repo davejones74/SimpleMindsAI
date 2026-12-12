@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import math
 import random
 import re
@@ -413,6 +414,111 @@ def _snapshot_optimizer_state(optimizer: torch.optim.Optimizer) -> Dict[str, Any
     }
 
 
+def build_optimizer(model: torch.nn.Module, cfg: "TrainConfig") -> torch.optim.Optimizer:
+    """Construct the exact production AdamW parameter-group split.
+
+    Kept in one place so fresh-state initialization and training cannot drift:
+    matrix parameters decay, vector/norm parameters do not.
+    """
+    decay, no_decay = [], []
+    for _name, param in model.named_parameters():
+        (no_decay if param.ndim < 2 else decay).append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": cfg.weightDecay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=cfg.learningRate,
+        betas=tuple(cfg.betas),
+        eps=cfg.eps,
+    )
+
+
+def create_fresh_train_state(
+    *,
+    model: torch.nn.Module,
+    cfg: "TrainConfig",
+    parent_version: str,
+    parent_model_sha256: str,
+    created_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a new zero-step optimizer/RNG state for an immutable parent.
+
+    This deliberately starts from fresh RNG streams and materializes zero AdamW
+    moments for every parameter. It never reads or copies a historical train
+    state. The order is intentionally empty: the next training run generates a
+    new order from its current snapshot using the existing selection policy,
+    rather than inheriting a historical cursor.
+    """
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(cfg.seed)
+
+    optimizer = build_optimizer(model, cfg)
+    for group in optimizer.param_groups:
+        for parameter in group["params"]:
+            optimizer.state[parameter] = {
+                "step": torch.zeros((), dtype=torch.float32),
+                "exp_avg": torch.zeros_like(parameter, memory_format=torch.preserve_format),
+                "exp_avg_sq": torch.zeros_like(parameter, memory_format=torch.preserve_format),
+            }
+
+    rng_state = _jsonable_rng(capture_rng_state())
+    rng_sha = hashlib.sha256(json.dumps(rng_state, sort_keys=True).encode("utf-8")).hexdigest()
+    order: List[int] = []
+    order_sha = hashlib.sha256(json.dumps(order).encode("utf-8")).hexdigest()
+    created = created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    optimizer_state = optimizer.state_dict()
+    state = {
+        "schema": SCHEMA,
+        "version": f"{parent_version}.fresh",
+        "parentVersion": parent_version,
+        "resumedFromStep": 0,
+        "config": cfg.to_json(),
+        "packing": None,
+        "corpusSplit": None,
+        "stepsCompleted": 0,
+        "computedStepsCompleted": 0,
+        "checkpointStepsCompleted": 0,
+        "tokensSeen": 0,
+        "selectBest": False,
+        "selectedStep": None,
+        "selectedValidationLoss": None,
+        "order": order,
+        "cursor": 0,
+        "orderPolicy": "generated-from-current-snapshot-at-first-run",
+        "orderSeed": cfg.seed,
+        "orderHash": order_sha,
+        "rngState": rng_state,
+        "optimizerMode": "fresh",
+        "optimizer": optimizer_state,
+        "freshInit": {
+            "schema": "sma/fresh-init@1",
+            "type": "fresh-optimizer-rng",
+            "createdAt": created,
+            "parentVersion": parent_version,
+            "parentModelSha256": parent_model_sha256,
+            "optimizerType": "adamw",
+            "optimizerConfig": cfg.to_json(),
+            "initialOptimizerStep": 0,
+            "optimizerStateSha256": optimizer_state_digest(optimizer_state),
+            "rngInitialization": {
+                "method": "seed-random-numpy-torch",
+                "seed": cfg.seed,
+                "rngStateSha256": rng_sha,
+            },
+            "orderPolicy": "generated-from-current-snapshot-at-first-run",
+            "orderSeed": cfg.seed,
+            "orderHash": order_sha,
+            "historicalStateRejected": True,
+            "historicalStateReason": "v939 optimizer/RNG state is legacy-misaligned (selectedStep 6, stepsCompleted 29, no checkpointStepsCompleted); it was not reused",
+        },
+    }
+    return state
+
+
 def learning_rate_at(step: int, cfg: TrainConfig) -> float:
     """Linear warm-up then cosine decay to minLearningRateRatio of peak."""
     if cfg.warmupSteps > 0 and step < cfg.warmupSteps:
@@ -736,18 +842,7 @@ def train(
     losses: List[float] = []
     validation_history: List[Dict[str, Any]] = []
 
-    decay, no_decay = [], []
-    for name, param in model.named_parameters():
-        (no_decay if param.ndim < 2 else decay).append(param)
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": cfg.weightDecay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
-        lr=cfg.learningRate,
-        betas=tuple(cfg.betas),
-        eps=cfg.eps,
-    )
+    optimizer = build_optimizer(model, cfg)
     layer_groups = layer_parameter_groups(model) if layer_activity_enabled else {}
 
     # Capture the optimizer hyperparameters this run constructed, including the

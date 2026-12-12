@@ -1380,9 +1380,15 @@ export async function executeFullRun({
     let workingOptimizerSource = null;
     if (workingCarry && trainingBaseline?.version) {
       const storeRoot = config.pythonStore ?? resolveStoreRoot();
-      const sourcePath = path.join(storeRoot, "_runs", `${trainingBaseline.version}.train-state.pt`);
+      const freshPath = path.join(storeRoot, "_runs", `${trainingBaseline.version}.fresh.train-state.pt`);
+      const legacyPath = path.join(storeRoot, "_runs", `${trainingBaseline.version}.train-state.pt`);
+      const sourcePath = existsSync(freshPath) ? freshPath : legacyPath;
       if (existsSync(sourcePath)) {
-        workingOptimizerSource = { path: sourcePath, sha256: await sha256File(sourcePath) };
+        workingOptimizerSource = {
+          path: sourcePath,
+          sha256: await sha256File(sourcePath),
+          fresh: sourcePath === freshPath,
+        };
       }
     }
     // RNG is only meaningful alongside a carried optimizer state. When the
@@ -1422,6 +1428,7 @@ export async function executeFullRun({
             sourceVersion: trainingBaseline?.version ?? null,
             sourcePath: workingOptimizerSource?.path ?? null,
             sourceSha256: workingOptimizerSource?.sha256 ?? null,
+            sourceFresh: workingOptimizerSource?.fresh === true,
             rngStateRequested: workingRngCarry,
             rngStatePresent: null,
             rngStateRestored: null,

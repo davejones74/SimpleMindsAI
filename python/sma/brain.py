@@ -470,6 +470,139 @@ def _rng_probe(state: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _preferred_train_state_path(root: Path, parent: str) -> Path:
+    """Prefer an explicitly approved fresh state over a parent's historical state."""
+    fresh = root / "_runs" / f"{parent}.fresh.train-state.pt"
+    if fresh.is_file():
+        return fresh
+    return root / "_runs" / f"{parent}.train-state.pt"
+
+
+def _validate_fresh_train_state(blob: Dict[str, Any], parent: str, parent_dir: Path) -> Dict[str, Any]:
+    """Fail closed unless this is an explicitly approved zero-step fresh state."""
+    import torch
+
+    fresh = blob.get("freshInit") if isinstance(blob, dict) else None
+    if not isinstance(fresh, dict):
+        raise ValueError("fresh state marker is missing")
+    if fresh.get("schema") != "sma/fresh-init@1" or fresh.get("type") != "fresh-optimizer-rng":
+        raise ValueError("fresh state marker has the wrong schema/type")
+    if fresh.get("parentVersion") != parent:
+        raise ValueError(f"fresh state parentVersion {fresh.get('parentVersion')} != {parent}")
+    model_path = parent_dir / "model.safetensors"
+    if not model_path.is_file():
+        raise ValueError(f"parent model is missing: {model_path}")
+    expected_hash = _sha256_file(model_path)
+    if fresh.get("parentModelSha256") != expected_hash:
+        raise ValueError("fresh state parentModelSha256 does not match parent model")
+    if fresh.get("historicalStateRejected") is not True:
+        raise ValueError("fresh state does not record rejection of historical optimizer state")
+    if blob.get("stepsCompleted") != 0 or blob.get("checkpointStepsCompleted") != 0:
+        raise ValueError("fresh state must start at step zero")
+    optimizer = blob.get("optimizer")
+    state = optimizer.get("state") if isinstance(optimizer, dict) else None
+    if not isinstance(state, dict) or not state:
+        raise ValueError("fresh state has no optimizer moments")
+    for index, entry in state.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"fresh optimizer state entry {index} is malformed")
+        step = entry.get("step")
+        step_value = float(step.item()) if hasattr(step, "item") else float(step)
+        if step_value != 0.0:
+            raise ValueError(f"fresh optimizer state entry {index} starts at step {step_value}")
+        for field in ("exp_avg", "exp_avg_sq"):
+            tensor = entry.get(field)
+            if tensor is None or not hasattr(tensor, "count_nonzero"):
+                raise ValueError(f"fresh optimizer state entry {index} is missing {field}")
+            if int(torch.count_nonzero(tensor)) != 0:
+                raise ValueError(f"fresh optimizer state entry {index} has non-zero {field}")
+    if not isinstance(blob.get("rngState"), dict):
+        raise ValueError("fresh state has no RNG state")
+    return fresh
+
+
+def cmd_init_state(args: argparse.Namespace) -> Dict[str, Any]:
+    """Create a new zero-step optimizer/RNG state from an immutable parent.
+
+    This writes a new sidecar artifact only. It never writes the parent's
+    directory, model, or historical train-state, and never changes pointers.
+    """
+    from transformers import AutoModelForCausalLM
+
+    from . import store, train as train_mod
+
+    root = Path(args.out)
+    parent = args.parent
+    parent_dir = store.version_path(root, parent)
+    if not store.is_committed(parent_dir):
+        raise FileNotFoundError(f"parent {parent} is not committed ({parent_dir})")
+    model_path = parent_dir / "model.safetensors"
+    if not model_path.is_file():
+        raise FileNotFoundError(f"parent {parent} has no model.safetensors")
+    output = Path(args.output) if args.output else root / "_runs" / f"{parent}.fresh.train-state.pt"
+    if output.exists():
+        raise FileExistsError(f"refusing to overwrite existing fresh state: {output}")
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    model = AutoModelForCausalLM.from_pretrained(parent_dir, dtype="auto").float()
+    cfg = train_mod.TrainConfig(
+        learningRate=args.lr,
+        steps=1,
+        sequenceLength=args.seq_len,
+        microBatchSize=args.micro_batch,
+        gradAccumSteps=args.grad_accum,
+        warmupSteps=args.warmup,
+        weightDecay=args.weight_decay,
+        betas=tuple(args.betas),
+        eps=args.eps,
+        validationBlocks=args.val_blocks,
+        seed=args.seed,
+        computeDtype=args.compute_dtype,
+        documentBoundary=args.document_boundary,
+        validationPolicy=args.validation_policy,
+        allowLegacyValidation=args.allow_legacy_validation,
+        requireProspectiveValidation=args.require_prospective_validation,
+    )
+    cfg.validate()
+    state = train_mod.create_fresh_train_state(
+        model=model,
+        cfg=cfg,
+        parent_version=parent,
+        parent_model_sha256=_sha256_file(model_path),
+    )
+    state["freshInit"]["artifactPath"] = str(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output.with_name(output.name + ".tmp")
+    import torch
+    torch.save(state, tmp)
+    os.replace(tmp, output)
+    artifact_hash = _sha256_file(output)
+    metadata = {
+        "schema": "sma/fresh-training-state@1",
+        "createdAt": state["freshInit"]["createdAt"],
+        "artifactPath": str(output),
+        "artifactSha256": artifact_hash,
+        "parentVersion": parent,
+        "parentModelSha256": state["freshInit"]["parentModelSha256"],
+        "optimizerSteps": 0,
+        "checkpointStepsCompleted": 0,
+        "orderPolicy": state["freshInit"]["orderPolicy"],
+        "orderSeed": state["freshInit"]["orderSeed"],
+        "orderHash": state["freshInit"]["orderHash"],
+        "rngStateSha256": state["freshInit"]["rngInitialization"]["rngStateSha256"],
+        "optimizerStateSha256": state["freshInit"]["optimizerStateSha256"],
+        "historicalStateRejected": True,
+        "historicalStateReason": state["freshInit"]["historicalStateReason"],
+        "optimizerConfig": state["config"],
+    }
+    meta_path = output.with_suffix(".json")
+    meta_tmp = meta_path.with_name(meta_path.name + ".tmp")
+    meta_tmp.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(meta_tmp, meta_path)
+    return {"ok": True, "verb": "init-state", "state": str(output), "metadata": str(meta_path), "artifactSha256": artifact_hash, "freshInit": state["freshInit"]}
+
+
 def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
     """Validate an explicit parent's optimizer continuation state, read-only.
 
@@ -491,7 +624,7 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
             f"parent {parent} is not committed ({parent_dir})",
             parent,
         )
-    optimizer_path = root / "_runs" / f"{parent}.train-state.pt"
+    optimizer_path = _preferred_train_state_path(root, parent)
     if not optimizer_path.is_file():
         return _optimizer_check_error(
             "OPTIMIZER_STATE_MISSING",
@@ -508,6 +641,17 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
             parent,
             optimizerPath=str(optimizer_path),
         )
+    fresh_init = blob.get("freshInit") if isinstance(blob, dict) else None
+    if fresh_init is not None:
+        try:
+            fresh_init = _validate_fresh_train_state(blob, parent, parent_dir)
+        except Exception as exc:
+            return _optimizer_check_error(
+                "FRESH_STATE_INVALID",
+                f"fresh state for parent {parent} is invalid: {exc}",
+                parent,
+                optimizerPath=str(optimizer_path),
+            )
     optimizer_state = blob.get("optimizer") if isinstance(blob, dict) else None
     if not isinstance(optimizer_state, dict):
         return _optimizer_check_error(
@@ -714,6 +858,7 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
         "rngStateSha256": rng_source_sha,
         "availableFields": ["optimizer"] + (["rngState"] if rng_present else []),
         "notCarriedFields": ["order", "cursor"],
+        "freshInit": fresh_init,
     }
 
 
@@ -861,11 +1006,14 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
     if getattr(args, "carry_optimizer", False):
         if args.resume_from:
             raise ValueError("--carry-optimizer and --resume-from are mutually exclusive")
-        carry_path = root / "_runs" / f"{parent}.train-state.pt"
+        carry_path = _preferred_train_state_path(root, parent)
         require_parent_optimizer = bool(getattr(args, "require_parent_optimizer", False))
         if carry_path.is_file():
             try:
                 blob = train_mod.load_train_state(carry_path)
+                fresh_init = blob.get("freshInit") if isinstance(blob, dict) else None
+                if fresh_init is not None:
+                    fresh_init = _validate_fresh_train_state(blob, parent, store.version_path(root, parent))
                 optimizer_blob = blob.get("optimizer")
                 if not isinstance(optimizer_blob, dict) or not optimizer_blob.get("state") or not optimizer_blob.get("param_groups"):
                     raise ValueError("optimizer state has no state/param_groups")
@@ -877,29 +1025,7 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                 legacy_reset_reason = f"optimizer state is corrupt or unusable: {exc}"
                 _log(f"optimizer state for working parent {parent} is unusable ({exc}); starting a fresh optimizer")
             else:
-                parent_state = None
-                parent_state_error = None
-                try:
-                    parent_state = store.read_json(store.version_path(root, parent) / "train-state.json")
-                except Exception as exc:
-                    parent_state_error = str(exc)
-                legacy_reason = train_mod.legacy_checkpoint_state_mismatch(parent_state)
-                if parent_state_error is not None or not isinstance(parent_state, dict):
-                    legacy_reason = (
-                        f"parent train-state.json is missing or unreadable: "
-                        f"{parent_state_error or 'not a JSON object'}"
-                    )
-                if legacy_reason:
-                    if require_parent_optimizer:
-                        raise ValueError(
-                            f"required optimizer state for parent {parent} is legacy-misaligned: {legacy_reason}"
-                        )
-                    legacy_reset_reason = legacy_reason
-                    _log(
-                        f"working parent {parent} has legacy checkpoint/optimizer misalignment "
-                        f"({legacy_reason}); starting a fresh optimizer and RNG state"
-                    )
-                else:
+                if fresh_init is not None:
                     carry_optimizer_state = optimizer_blob
                     carry_optimizer_from = parent
                     if getattr(args, "carry_rng_state", False):
@@ -910,7 +1036,42 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
                             rng_state_source_sha = hashlib.sha256(
                                 json.dumps(rng, sort_keys=True).encode("utf-8")
                             ).hexdigest()
-                    _log(f"carrying optimizer moments from parent {parent}")
+                    _log(f"carrying approved fresh optimizer/RNG state from {carry_path}")
+                else:
+                    parent_state = None
+                    parent_state_error = None
+                    try:
+                        parent_state = store.read_json(store.version_path(root, parent) / "train-state.json")
+                    except Exception as exc:
+                        parent_state_error = str(exc)
+                    legacy_reason = train_mod.legacy_checkpoint_state_mismatch(parent_state)
+                    if parent_state_error is not None or not isinstance(parent_state, dict):
+                        legacy_reason = (
+                            f"parent train-state.json is missing or unreadable: "
+                            f"{parent_state_error or 'not a JSON object'}"
+                        )
+                    if legacy_reason:
+                        if require_parent_optimizer:
+                            raise ValueError(
+                                f"required optimizer state for parent {parent} is legacy-misaligned: {legacy_reason}"
+                            )
+                        legacy_reset_reason = legacy_reason
+                        _log(
+                            f"working parent {parent} has legacy checkpoint/optimizer misalignment "
+                            f"({legacy_reason}); starting a fresh optimizer and RNG state"
+                        )
+                    else:
+                        carry_optimizer_state = optimizer_blob
+                        carry_optimizer_from = parent
+                        if getattr(args, "carry_rng_state", False):
+                            rng = blob.get("rngState")
+                            if isinstance(rng, dict) and {"python", "numpy", "torch"} <= set(rng):
+                                carry_rng_state = rng
+                                rng_state_present = True
+                                rng_state_source_sha = hashlib.sha256(
+                                    json.dumps(rng, sort_keys=True).encode("utf-8")
+                                ).hexdigest()
+                        _log(f"carrying optimizer moments from parent {parent}")
         elif require_parent_optimizer:
             raise ValueError(f"required optimizer state is missing for parent {parent}: {carry_path}")
         else:
@@ -2840,6 +3001,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="also restore the parent's recorded RNG state when carrying optimizer moments",
     )
     sp.set_defaults(func=cmd_train)
+
+    sp = sub.add_parser(
+        "init-state",
+        help="create a new zero-step optimizer/RNG state from a committed parent (read-only parent)",
+    )
+    sp.add_argument("--parent", required=True, help="immutable parent version, e.g. v939")
+    sp.add_argument("--out", default=str(store_root()))
+    sp.add_argument("--output", default=None, help="new .train-state.pt path; default _runs/<parent>.fresh.train-state.pt")
+    sp.add_argument("--lr", type=float, required=True)
+    sp.add_argument("--weight-decay", type=float, default=0.01)
+    sp.add_argument("--betas", type=lambda v: [float(x) for x in v.split(",")], default=[0.9, 0.95])
+    sp.add_argument("--eps", type=float, default=1e-8)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--seq-len", type=int, default=128)
+    sp.add_argument("--micro-batch", type=int, default=2)
+    sp.add_argument("--grad-accum", type=int, default=2)
+    sp.add_argument("--warmup", type=int, default=10)
+    sp.add_argument("--val-blocks", type=int, default=32)
+    sp.add_argument("--compute-dtype", default="bfloat16", choices=["bfloat16", "float32"])
+    sp.add_argument("--document-boundary", choices=["separator", "eos"], default="separator")
+    sp.add_argument("--validation-policy", choices=["document-source-disjoint", "legacy-tail-split"], default="document-source-disjoint")
+    sp.add_argument("--allow-legacy-validation", action="store_true")
+    sp.add_argument("--require-prospective-validation", action="store_true")
+    sp.set_defaults(func=cmd_init_state)
 
     sp = sub.add_parser(
         "optimizer-check",

@@ -892,3 +892,86 @@ def test_repetition_metrics_flags_degenerate_output(tokenizer):
     assert degenerate["rep2"] is None or degenerate["rep2"] <= varied["rep2"] or degenerate["rep2"] < 1.0
     assert degenerate["maxRun"] >= 1
     assert varied["maxRun"] >= 1
+
+
+def test_create_fresh_train_state_is_zero_step_and_never_copies_history(small_model, tmp_path):
+    model, _config, _sizes = small_model
+    model = model.float()
+    before = train_mod.named_parameter_snapshots(model)
+    state = train_mod.create_fresh_train_state(
+        model=model,
+        cfg=_cfg(),
+        parent_version="v939",
+        parent_model_sha256="parent-model-sha",
+        created_at="2026-12-12T00:00:00Z",
+    )
+
+    assert state["schema"] == train_mod.SCHEMA
+    assert state["parentVersion"] == "v939"
+    assert state["stepsCompleted"] == 0
+    assert state["checkpointStepsCompleted"] == 0
+    assert state["computedStepsCompleted"] == 0
+    assert state["selectedStep"] is None
+    assert state["selectBest"] is False
+    assert train_mod.legacy_checkpoint_state_mismatch(state) is None
+    assert state["freshInit"]["type"] == "fresh-optimizer-rng"
+    assert state["freshInit"]["parentModelSha256"] == "parent-model-sha"
+    assert state["freshInit"]["historicalStateRejected"] is True
+    assert state["order"] == []
+    assert state["cursor"] == 0
+    assert state["freshInit"]["orderPolicy"] == "generated-from-current-snapshot-at-first-run"
+    assert state["freshInit"]["rngInitialization"]["rngStateSha256"]
+    assert state["freshInit"]["optimizerStateSha256"]
+
+    optimizer = state["optimizer"]
+    assert optimizer["param_groups"]
+    assert optimizer["state"]
+    for entry in optimizer["state"].values():
+        assert float(entry["step"].item()) == 0.0
+        assert int(entry["exp_avg"].count_nonzero()) == 0
+        assert int(entry["exp_avg_sq"].count_nonzero()) == 0
+
+    # Loading the persisted artifact restores the same zero moments and RNG.
+    path = tmp_path / "v939.fresh.train-state.pt"
+    torch.save(state, path)
+    loaded = torch.load(path, map_location="cpu", weights_only=False)
+    assert train_mod.optimizer_state_digest(loaded["optimizer"]) == train_mod.optimizer_state_digest(optimizer)
+    train_mod.restore_rng_state(loaded["rngState"])
+    restored_rng = train_mod._jsonable_rng(train_mod.capture_rng_state())
+    assert restored_rng == loaded["rngState"]
+
+    # Creating state is read-only with respect to the parent model weights.
+    after = train_mod.named_parameter_snapshots(model)
+    assert train_mod.diff_tensors(before, after)["changed"] == []
+
+
+def test_fresh_state_preferred_and_validated_fail_closed(small_model, tmp_path):
+    from sma import brain as brain_mod
+
+    model, _config, _sizes = small_model
+    model = model.float()
+    parent = "v939"
+    parent_dir = tmp_path / parent
+    parent_dir.mkdir()
+    (parent_dir / "model.safetensors").write_bytes(b"parent-model")
+    parent_sha = train_mod.hashlib.sha256(b"parent-model").hexdigest()
+    state = train_mod.create_fresh_train_state(
+        model=model,
+        cfg=_cfg(),
+        parent_version=parent,
+        parent_model_sha256=parent_sha,
+    )
+
+    runs = tmp_path / "_runs"
+    runs.mkdir()
+    (runs / f"{parent}.train-state.pt").write_bytes(b"legacy")
+    fresh = runs / f"{parent}.fresh.train-state.pt"
+    torch.save(state, fresh)
+
+    assert brain_mod._preferred_train_state_path(tmp_path, parent) == fresh
+    assert brain_mod._validate_fresh_train_state(state, parent, parent_dir)["historicalStateRejected"] is True
+
+    bad = copy.deepcopy(state)
+    bad["optimizer"]["state"][next(iter(bad["optimizer"]["state"]))]["step"] = torch.tensor(1.0)
+    with pytest.raises(ValueError, match="starts at step"):
+        brain_mod._validate_fresh_train_state(bad, parent, parent_dir)

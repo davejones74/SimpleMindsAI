@@ -313,6 +313,33 @@ test("second run trains from the working pointer, not the stable active model", 
   });
 });
 
+test("working carry prefers an explicitly approved fresh state sidecar", async () => {
+  const pythonStore = tmp();
+  await withConfig({ ...baseConfig, pythonStore }, async () => {
+    const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v939" });
+    mkdirSync(path.join(pythonStore, "_runs"), { recursive: true });
+    writeFileSync(path.join(pythonStore, "_runs", "v939.fresh.train-state.pt"), "approved-fresh-state");
+    fake.setLoss("v939", 10.0);
+    fake.setLoss("v901", 9.99);
+    const out = await executeFullRun({
+      registry,
+      options,
+      deps: { store, trainer: fake.trainer, evaluateLoss: fake.evaluateLoss, setActive, evalSeed: async () => [
+        { promptId: "q1", prompt: "Question one?", completion: "A complete answer." },
+        { promptId: "q2", prompt: "Question two?", completion: "Another complete answer." },
+      ] },
+    });
+    assert.equal(out.run.parentSelection, "working");
+    assert.equal(out.run.optimizerCarryMode, "working-parent");
+    assert.equal(out.run.optimizerCarry.sourcePath, path.join(pythonStore, "_runs", "v939.fresh.train-state.pt"));
+    assert.equal(out.run.optimizerCarry.sourceFresh, true);
+    assert.equal(fake.calls.trainConfigs.at(-1).carryOptimizer, true);
+    assert.equal(fake.calls.trainConfigs.at(-1).carryRngState, true);
+    await store.close();
+    await registry.close();
+  });
+});
+
 test("working carry reset for an unsafe parent is visible in run provenance", async () => {
   await withConfig(baseConfig, async () => {
     const { registry, store, options, fake, setActive } = await setup({ startingWorking: "v1051" });
