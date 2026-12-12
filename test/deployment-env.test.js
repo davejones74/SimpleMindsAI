@@ -35,6 +35,15 @@ test("X1 Pro deployment env pins the approved training policy explicitly", async
   }
 });
 
+test("X1 Pro env includes only the verified arts discovery seeds", async () => {
+  const env = parseEnv(await readFile(path.join(REPO, "deploy/etc/x1pro.simpleminds.env"), "utf8"));
+  const seeds = String(env.get("CRAWL_DISCOVERY_SEEDS") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  assert.ok(seeds.includes("https://www.tate.org.uk/art"), "verified Tate arts seed present");
+  assert.ok(seeds.includes("https://www.arts.gov/art-works"), "verified NEA arts seed present");
+  assert.equal(seeds.some((s) => /metmuseum\.org/i.test(s)), false, "the 429/challenge Met seed is not added");
+  assert.equal(new Set(seeds).size, seeds.length, "seed list has no duplicates");
+});
+
 test(".env.example and the X1 Pro env agree on training-policy values", async () => {
   const example = parseEnv(await readFile(path.join(REPO, ".env.example"), "utf8"));
   const deploy = parseEnv(await readFile(path.join(REPO, "deploy/etc/x1pro.simpleminds.env"), "utf8"));
