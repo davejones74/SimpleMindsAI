@@ -642,6 +642,14 @@ def cmd_optimizer_check(args: argparse.Namespace) -> Dict[str, Any]:
             optimizerPath=str(optimizer_path),
         )
     fresh_init = blob.get("freshInit") if isinstance(blob, dict) else None
+    fresh_expected = optimizer_path.name.endswith(".fresh.train-state.pt")
+    if fresh_expected and fresh_init is None:
+        return _optimizer_check_error(
+            "FRESH_STATE_INVALID",
+            f"fresh state for parent {parent} is missing its freshInit marker",
+            parent,
+            optimizerPath=str(optimizer_path),
+        )
     if fresh_init is not None:
         try:
             fresh_init = _validate_fresh_train_state(blob, parent, parent_dir)
@@ -1008,16 +1016,23 @@ def _cmd_train_locked(args: argparse.Namespace, root: Path, version: str, node_r
             raise ValueError("--carry-optimizer and --resume-from are mutually exclusive")
         carry_path = _preferred_train_state_path(root, parent)
         require_parent_optimizer = bool(getattr(args, "require_parent_optimizer", False))
+        fresh_expected = carry_path.name.endswith(".fresh.train-state.pt")
         if carry_path.is_file():
             try:
                 blob = train_mod.load_train_state(carry_path)
                 fresh_init = blob.get("freshInit") if isinstance(blob, dict) else None
+                if fresh_expected and fresh_init is None:
+                    raise ValueError("fresh state is missing its freshInit marker")
                 if fresh_init is not None:
                     fresh_init = _validate_fresh_train_state(blob, parent, store.version_path(root, parent))
                 optimizer_blob = blob.get("optimizer")
                 if not isinstance(optimizer_blob, dict) or not optimizer_blob.get("state") or not optimizer_blob.get("param_groups"):
                     raise ValueError("optimizer state has no state/param_groups")
             except Exception as exc:
+                if fresh_expected:
+                    raise ValueError(
+                        f"approved fresh state for parent {parent} is invalid: {exc}"
+                    ) from exc
                 if require_parent_optimizer:
                     raise ValueError(
                         f"required optimizer state for parent {parent} is corrupt or incompatible: {exc}"

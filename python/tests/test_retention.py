@@ -658,3 +658,16 @@ def test_write_json_is_atomic_and_leaves_no_partial_temp(store_root, tmp_path):
     store.write_json(target, {"version": "v001"})
     assert json.loads(target.read_text())["version"] == "v001"
     assert not list(tmp_path.glob(".*.writing.*"))
+
+
+def test_prune_runs_never_deletes_an_approved_fresh_state_sidecar(store_root):
+    make_version(store_root, "v001")
+    runs = store_root / store.RUNS_DIR_NAME
+    runs.mkdir()
+    (runs / "v001.train-state.pt").write_bytes(b"legacy")
+    fresh = runs / "v001.fresh.train-state.pt"
+    fresh.write_bytes(b"approved fresh")
+    plan = store.plan_prune_runs(store_root, keep=1, active="v001")
+    assert all(candidate["name"] != fresh.name for candidate in plan["prune"])
+    store.prune_runs(store_root, keep=1, active="v001", confirm=True)
+    assert fresh.is_file(), "approved fresh optimizer/RNG sidecar must never be pruned"

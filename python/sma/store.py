@@ -1011,6 +1011,10 @@ def plan_prune_runs(
     candidates: list[Dict[str, Any]] = []
     if runs_dir.is_dir():
         for path in sorted(runs_dir.glob("*.train-state.pt")):
+            # Approved fresh optimizer/RNG sidecars are explicit operator
+            # artifacts, not resumable candidate state. They are never pruned.
+            if path.name.endswith(".fresh.train-state.pt"):
+                continue
             version = path.name[: -len(".train-state.pt")]
             try:
                 size = path.stat().st_size
