@@ -51,6 +51,8 @@ async function addChild(frontier, {
   });
   if (state === "rejected") await frontier.markRejected(url, { reason: "test" });
   if (state === "visited") await frontier.markVisited(url);
+  if (state === "deferred") await frontier.markFailed(url, { maxRetries: 2, incrementRetries: true });
+  if (state === "failed") await frontier.markFailed(url, { maxRetries: 1, incrementRetries: true });
 }
 
 test("backfill identifies direct operator-seed children and fails closed on ambiguous provenance", async () => {
@@ -64,6 +66,8 @@ test("backfill identifies direct operator-seed children and fails closed on ambi
   await addChild(f, { url: "https://child.example/focused", parent: seed, focusClass: "focus", focusAudit: { policyVersion: "existing-policy" } });
   await addChild(f, { url: "https://child.example/rejected", parent: seed, state: "rejected" });
   await addChild(f, { url: "https://child.example/visited", parent: seed, state: "visited" });
+  await addChild(f, { url: "https://child.example/deferred", parent: seed, state: "deferred" });
+  await addChild(f, { url: "https://child.example/failed", parent: seed, state: "failed" });
   await addChild(f, { url: "https://child.example/missing-provenance", parent: seed, provenance: false });
   await f.enqueue("https://child.example/ambiguous-parent", { depth: 1, parent: seed, seed, focusClass: "broad", discoveryProvenance: { type: "link_extraction", parentUrl: "https://else.example/page" } });
   await addChild(f, { url: "https://child.example/seed-mismatch", parent: seed, seed: "https://else.example/page" });
@@ -88,6 +92,8 @@ test("backfill identifies direct operator-seed children and fails closed on ambi
   assert.equal(result.bySeed[seed], 1);
   assert.equal(result.records.find((r) => r.url === "https://child.example/rejected").reason, "state:rejected");
   assert.equal(result.records.find((r) => r.url === "https://child.example/visited").reason, "state:visited");
+  assert.equal(result.records.find((r) => r.url === "https://child.example/deferred").reason, "state:deferred");
+  assert.equal(result.records.find((r) => r.url === "https://child.example/failed").reason, "state:failed");
   assert.equal(result.records.find((r) => r.url === "https://child.example/missing-provenance").reason, "missing-parent-or-provenance");
   assert.equal(result.records.find((r) => r.url === "https://child.example/ambiguous-parent").reason, "ambiguous-parent");
   assert.equal(result.records.find((r) => r.url === "https://child.example/seed-mismatch").reason, "seed-mismatch");
@@ -143,6 +149,23 @@ test("backfill is bounded per seed and leaves the next broad child untouched", a
   const again = await f.backfillOperatorSeedFocus({ dryRun: false, maxPerSeed: 2 });
   assert.equal(again.totals.promoted, 0);
   assert.equal(f.get("https://child.example/3").focusClass, "broad", "repeated execution must not exceed the per-seed limit");
+});
+
+test("pre-existing focused direct children consume the per-seed backfill budget", async () => {
+  const { frontier: f } = await fresh();
+  const seed = "https://seed.example/topic";
+  await addOperatorSeed(f, seed);
+  await addChild(f, { url: "https://child.example/existing-focus", parent: seed, focusClass: "focus", focusAudit: { policyVersion: "existing-policy" } });
+  await addChild(f, { url: "https://child.example/queued-1", parent: seed });
+  await addChild(f, { url: "https://child.example/queued-2", parent: seed });
+
+  const result = await f.backfillOperatorSeedFocus({ dryRun: false, maxPerSeed: 2 });
+
+  assert.equal(result.totals.promoted, 1);
+  assert.equal(result.totals.perSeedLimited, 1);
+  assert.equal(f.get("https://child.example/existing-focus").focusAudit.policyVersion, "existing-policy");
+  assert.equal(f.get("https://child.example/queued-1").focusClass, "focus");
+  assert.equal(f.get("https://child.example/queued-2").focusClass, "broad");
 });
 
 test("backfilled focus is selected before broad work and broad fairness remains", async () => {
