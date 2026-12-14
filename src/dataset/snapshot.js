@@ -147,15 +147,25 @@ const SUBJECT_ALIASES = Object.freeze({
 
 const DEFAULT_SUBJECT_MIX_TEXT = "general:35,history:17.5,science:15,technology:20,society:5,arts:7.5";
 
+// Boundary-aware fallback vocabulary. Exact aliases above remain authoritative;
+// these patterns handle qualified labels such as "quantum physics" without
+// letting an unrelated word substring (e.g. "smart" containing "art" or
+// "lawn" containing "law") move an article into the wrong subject bucket.
+const SUBJECT_PATTERNS = Object.freeze([
+  ["history", /\b(?:[a-z0-9]*history|archaeolog\w*)\b/],
+  ["science", /\b(?:science|sciences|scientific|neuroscience|neurosciences|bioscience|biosciences|geoscience|geosciences|physics|physicist\w*|chem\w*|biolog\w*|astro|astronom\w*|astrophysic\w*|astronaut\w*|[a-z0-9]*medic\w*|[a-z0-9]*health\w*)\b/],
+  ["technology", /\b(?:tech(?!nique)\w*|[^\s]+tech\w*|[a-z0-9]*comput\w*|software|engineering|engineer\w*|machine learning|artificial intelligence|internet|blockchain)\b/],
+  ["society", /\b(?:society|societies|politic\w*|business\w*|financ\w*|econom\w*|law|laws|lawyer\w*|education\w*)\b/],
+  ["arts", /\b(?:art|arts|artist\w*|artwork\w*|artefact\w*|artisan\w*|music\w*|literatur\w*|philosoph\w*|religio\w*|museum|museums|gallery|galleries|painting|paintings|painter|painters|sculpture|sculptures|sculptor|sculptors|film|films|photograph\w*|fiction\w*|poetry|poem|poems|poet|poets|theater|theatre)\b/],
+]);
+
 /** Deterministic subject bucket used only for training-balance selection. */
 export function trainingSubject(domain) {
   const raw = String(domain ?? "").trim().toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ");
   if (SUBJECT_ALIASES[raw]) return SUBJECT_ALIASES[raw];
-  if (raw.includes("history") || raw.includes("archaeolog")) return "history";
-  if (raw.includes("science") || raw.includes("physics") || raw.includes("chem") || raw.includes("biolog") || raw.includes("astro") || raw.includes("medic") || raw.includes("health")) return "science";
-  if (raw.includes("tech") || raw.includes("comput") || raw.includes("software") || raw.includes("engineering")) return "technology";
-  if (raw.includes("society") || raw.includes("politic") || raw.includes("business") || raw.includes("financ") || raw.includes("econom") || raw.includes("law") || raw.includes("education")) return "society";
-  if (raw.includes("art") || raw.includes("music") || raw.includes("literat") || raw.includes("philosoph") || raw.includes("religion")) return "arts";
+  for (const [subject, pattern] of SUBJECT_PATTERNS) {
+    if (pattern.test(raw)) return subject;
+  }
   return "general";
 }
 
