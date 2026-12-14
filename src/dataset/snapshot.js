@@ -149,14 +149,19 @@ const DEFAULT_SUBJECT_MIX_TEXT = "general:35,history:17.5,science:15,technology:
 
 // Boundary-aware fallback vocabulary. Exact aliases above remain authoritative;
 // these patterns handle qualified labels such as "quantum physics" without
-// letting an unrelated word substring (e.g. "smart" containing "art" or
-// "lawn" containing "law") move an article into the wrong subject bucket.
+// letting an unrelated word substring (e.g. "smart" containing "art") move an
+// article into the wrong subject bucket. Unicode-aware boundaries also stop
+// accented words such as "arté" from matching the bare token "art".
+const SUBJECT_WORD_PREFIX = "(?<![\\p{L}\\p{N}])";
+const SUBJECT_WORD_SUFFIX = "(?![\\p{L}\\p{N}])";
+const subjectWords = (body) => new RegExp(`${SUBJECT_WORD_PREFIX}(?:${body})${SUBJECT_WORD_SUFFIX}`, "u");
+
 const SUBJECT_PATTERNS = Object.freeze([
-  ["history", /\b(?:[a-z0-9]*history|archaeolog\w*)\b/],
-  ["science", /\b(?:science|sciences|scientific|neuroscience|neurosciences|bioscience|biosciences|geoscience|geosciences|physics|physicist\w*|chem\w*|biolog\w*|astro|astronom\w*|astrophysic\w*|astronaut\w*|[a-z0-9]*medic\w*|[a-z0-9]*health\w*)\b/],
-  ["technology", /\b(?:tech(?!nique)\w*|[^\s]+tech\w*|[a-z0-9]*comput\w*|software|engineering|engineer\w*|machine learning|artificial intelligence|internet|blockchain)\b/],
-  ["society", /\b(?:society|societies|politic\w*|business\w*|financ\w*|econom\w*|law|laws|lawyer\w*|education\w*)\b/],
-  ["arts", /\b(?:art|arts|artist\w*|artwork\w*|artefact\w*|artisan\w*|music\w*|literatur\w*|philosoph\w*|religio\w*|museum|museums|gallery|galleries|painting|paintings|painter|painters|sculpture|sculptures|sculptor|sculptors|film|films|photograph\w*|fiction\w*|poetry|poem|poems|poet|poets|theater|theatre)\b/],
+  ["history", subjectWords("[\\p{L}\\p{N}]*history|archaeolog[\\p{L}\\p{N}]*")],
+  ["science", subjectWords("(?!conscience)[\\p{L}\\p{N}]*science[\\p{L}\\p{N}]*|scientific|(?!metaphysics)[\\p{L}\\p{N}]*physics|physicist[\\p{L}\\p{N}]*|astro|astronom[\\p{L}\\p{N}]*|astrophysic[\\p{L}\\p{N}]*|astronaut[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*chem(?:istry|ical|icals|ist|ists)|chemotherap[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*biolog[\\p{L}\\p{N}]*|(?!comedic)[\\p{L}\\p{N}]*medic[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*health[\\p{L}\\p{N}]*")],
+  ["technology", subjectWords("[\\p{L}\\p{N}]*tech(?!nique)[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*comput[\\p{L}\\p{N}]*|software|[\\p{L}\\p{N}]*engineer[\\p{L}\\p{N}]*|machine learning|artificial intelligence|internet|blockchain")],
+  ["society", subjectWords("society|societies|[\\p{L}\\p{N}]*politic[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*financ[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*econom[\\p{L}\\p{N}]*|[\\p{L}\\p{N}]*business[\\p{L}\\p{N}]*|(?:un)?lawful|law|lawmakers?|lawsuit|laws|lawyers?|[\\p{L}\\p{N}]*education[\\p{L}\\p{N}]*")],
+  ["arts", subjectWords("art|arts|artist[\\p{L}\\p{N}]*|art(?:sy|ful)[\\p{L}\\p{N}]*|artwork[\\p{L}\\p{N}]*|artefact[\\p{L}\\p{N}]*|artifact[\\p{L}\\p{N}]*|artisan[\\p{L}\\p{N}]*|music[\\p{L}\\p{N}]*|literatur[\\p{L}\\p{N}]*|literary|philosoph[\\p{L}\\p{N}]*|religio[\\p{L}\\p{N}]*|museum|museums|gallery|galleries|painting[\\p{L}\\p{N}]*|painter[\\p{L}\\p{N}]*|sculptur[\\p{L}\\p{N}]*|sculptor[\\p{L}\\p{N}]*|film[\\p{L}\\p{N}]*|fiction|fictions|fictional|nonfiction|nonfictional|photograph[\\p{L}\\p{N}]*|poet[\\p{L}\\p{N}]*|poem|poems|theat(?:er|re)[\\p{L}\\p{N}]*|cinema|drama|opera|orchestra|ballet|dance")],
 ]);
 
 /** Deterministic subject bucket used only for training-balance selection. */

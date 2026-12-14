@@ -29,6 +29,9 @@ test("unrelated words containing art/law/tech substrings are not misclassified",
   assert.equal(trainingSubject("metaphysics"), "general");
   assert.equal(trainingSubject("astrology"), "general");
   assert.equal(trainingSubject("technique"), "general");
+  assert.equal(trainingSubject("biotechnique"), "general");
+  assert.equal(trainingSubject("comedic"), "general");
+  assert.equal(trainingSubject("arté"), "general");
 });
 
 test("genuine art, artist, museum and music phrases remain arts", () => {
@@ -61,6 +64,17 @@ test("genuine art, artist, museum and music phrases remain arts", () => {
     "poetry",
     "theater",
     "arts and entertainment",
+    "literary",
+    "artifact",
+    "artifacts",
+    "filmmaker",
+    "nonfiction",
+    "poetic",
+    "drama",
+    "cinema",
+    "artsy",
+    "artful",
+    "café-art",
   ]) {
     assert.equal(trainingSubject(label), "arts", `${label} should remain arts`);
   }
@@ -77,13 +91,23 @@ test("existing subject classifications remain stable where expected", () => {
   assert.equal(trainingSubject("neuroscience"), "science");
   assert.equal(trainingSubject("astro-ph.GA"), "science");
   assert.equal(trainingSubject("telemedicine research"), "science");
+  assert.equal(trainingSubject("biochemistry"), "science");
+  assert.equal(trainingSubject("microbiology"), "science");
+  assert.equal(trainingSubject("neurobiology"), "science");
+  assert.equal(trainingSubject("astrobiology"), "science");
+  assert.equal(trainingSubject("geophysics"), "science");
+  assert.equal(trainingSubject("biophysics"), "science");
+  assert.equal(trainingSubject("electrochemistry"), "science");
   assert.equal(trainingSubject("technology"), "technology");
   assert.equal(trainingSubject("computer science"), "technology");
   assert.equal(trainingSubject("techdirt"), "technology");
+  assert.equal(trainingSubject("bioengineering"), "technology");
   assert.equal(trainingSubject("vintagecomputerforum.org"), "technology");
   assert.equal(trainingSubject("politics"), "society");
   assert.equal(trainingSubject("businessinsider.com"), "society");
   assert.equal(trainingSubject("law"), "society");
+  assert.equal(trainingSubject("lawmakers"), "society");
+  assert.equal(trainingSubject("lawsuit"), "society");
   assert.equal(trainingSubject("education"), "society");
   assert.equal(trainingSubject("random-domain"), "general");
   assert.equal(trainingSubject("howto"), "general");
